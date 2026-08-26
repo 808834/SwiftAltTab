@@ -1,0 +1,13 @@
+# 代码签名证书导出文件 —— 含私钥，绝不能进版本库
+*.p12
+*.pem
+*.key
+
+build/
+build.log
+
+.DS_Store
+
+# 开发流程配置，不随仓库分发
+openspec/
+.claude/

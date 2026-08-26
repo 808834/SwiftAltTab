@@ -1,0 +1,372 @@
+import AppKit
+import ApplicationServices
+
+/// 命令行诊断工具。
+///
+/// `--diagnose` 的用途：在信任过滤规则之前先**实测**每个 app 的每个 AX 窗口的
+/// role / subrole / level，用真实数据校验 `WindowFilter` 的常量选得对不对。
+enum Diagnostics {
+
+    // MARK: - --diagnose
+
+    static func diagnose() {
+        guard requireAccessibility() else { return }
+
+        AXWorker.shared.start()
+        let probe = SpaceProbe.probe()
+        let apps = regularApps()
+        let results = observeAll(apps)
+
+        print("=== SwiftAltTab AX 诊断 ===")
+        print("辅助功能: 已授权    屏幕录制: \(Permissions.screenRecordingGranted ? "已授权" : "未授权")")
+        print("常规应用: \(apps.count) 个\n")
+
+        var total = 0, kept = 0, noWindowID = 0
+        for app in apps {
+            guard let snapshots = results[app.processIdentifier] else {
+                print("\(app.localizedName ?? "?") [pid \(app.processIdentifier)]  ⏱ AX 超时，已跳过\n")
+                continue
+            }
+            guard !snapshots.isEmpty else { continue }
+            let accepted = Set(WindowFilter.apply(snapshots, levels: probe.levels).map(\.element))
+
+            print("\(app.localizedName ?? "?") [pid \(app.processIdentifier)]  \(snapshots.count) 个 AX 窗口")
+            for s in snapshots {
+                total += 1
+                if s.windowID == nil { noWindowID += 1 }
+                if accepted.contains(s.element) { kept += 1 }
+
+                let mark = accepted.contains(s.element) ? "✓" : "✗"
+                let subrole = (s.subrole ?? "nil").replacingOccurrences(of: "AX", with: "")
+                let level = s.windowID.flatMap { probe.levels[$0] }
+                let flags = [s.minimized ? "最小化" : nil, s.fullscreen ? "全屏" : nil,
+                             s.viaBruteForce ? "补发现" : nil,
+                             s.hasMinimizeButton ? "有最小化钮" : nil,
+                             s.hasCloseButton ? "有关闭钮" : nil]
+                    .compactMap { $0 }.joined(separator: ",")
+                let title = s.title.isEmpty ? "（无标题）" : s.title
+                print("  \(mark) \(subrole.padded(15))"
+                    + " lv=\((level.map(String.init) ?? "—").padded(3))"
+                    + " wid=\((s.windowID.map(String.init) ?? "—").padded(7))"
+                    + " \("\(Int(s.frame.width))×\(Int(s.frame.height))".padded(11))"
+                    + " \(flags.padded(34))\(title)")
+            }
+            print("")
+        }
+
+        let coverage = total > 0 ? (total - noWindowID) * 100 / total : 0
+        let bruteForced = results.values.flatMap { $0 }.filter(\.viaBruteForce).count
+        print("—— 汇总 ——")
+        print("AX 窗口总数        : \(total)   （其中 \(bruteForced) 个不在 kAXWindows 列表里，靠暴力枚举补发现 —— 通常在其他 Space）")
+        print("通过过滤（✓）      : \(kept)")
+        print("被过滤掉（✗）      : \(total - kept)")
+        print("取不到 CGWindowID  : \(noWindowID)   （私有 API 覆盖率 \(coverage)%）")
+    }
+
+    // MARK: - --list
+
+    static func list() {
+        guard requireAccessibility() else { return }
+
+        AXWorker.shared.start()
+        let probe = SpaceProbe.probe()
+        let apps = regularApps()
+        let results = observeAll(apps)
+
+        var total = 0
+        var shown: [(NSRunningApplication, [AXWindowSnapshot])] = []
+        for app in apps {
+            let kept = WindowFilter.apply(results[app.processIdentifier] ?? [], levels: probe.levels)
+            guard !kept.isEmpty else { continue }
+            shown.append((app, kept))
+            total += kept.count
+        }
+
+        print("共 \(shown.count) 个应用、\(total) 个窗口")
+        for (app, snapshots) in shown {
+            print("\(app.localizedName ?? "?") [pid \(app.processIdentifier)] (\(snapshots.count) 个窗口):")
+            for s in snapshots {
+                let onCurrentSpace = s.windowID.map { probe.onScreenIDs.contains($0) } ?? true
+                let state: String
+                if s.minimized { state = "  （已最小化）" }
+                else if app.isHidden { state = "  （应用已隐藏）" }
+                else if !onCurrentSpace { state = s.viaBruteForce ? "  （其他空间，补发现）" : "  （其他空间）" }
+                else { state = "" }
+                print("  • \(s.title.isEmpty ? "（无标题）" : s.title)"
+                    + "   \(Int(s.frame.width))×\(Int(s.frame.height))"
+                    + "  wid=\(s.windowID.map(String.init) ?? "—")\(state)")
+            }
+        }
+    }
+
+    // MARK: - --captest（对比两种截图方式对各类窗口的效果）
+
+    /// 结果同时写到文件 —— 通过 `open --args --captest` 启动时 stdout 是看不到的，
+    /// 而只有走 LaunchServices 启动，进程才拿得到屏幕录制权限。
+    static let capTestLogPath = Log.directory + "/captest.txt"
+    private static var capTestBuffer = ""
+    private static func out(_ line: String) {
+        print(line)
+        capTestBuffer += line + "\n"
+    }
+
+    static func capTest() {
+        guard requireAccessibility() else { return }
+
+        AXWorker.shared.start()
+        let probe = SpaceProbe.probe()
+        let apps = regularApps()
+        let results = observeAll(apps)
+
+        out("=== 截图能力实测 ===")
+        out("屏幕录制: \(Permissions.screenRecordingGranted ? "已授权" : "未授权")\n")
+        out("状态        wid      CGWindowListCreateImage    CGSHWCaptureWindowList     窗口")
+        out(String(repeating: "-", count: 100))
+
+        var cgOK = 0, cgsOK = 0, total = 0
+        for app in apps {
+            for s in WindowFilter.apply(results[app.processIdentifier] ?? [], levels: probe.levels) {
+                guard let wid = s.windowID else { continue }
+                total += 1
+                let onCurrentSpace = probe.onScreenIDs.contains(wid)
+                let state = s.minimized ? "最小化" : (app.isHidden ? "已隐藏"
+                          : (onCurrentSpace ? "可见" : "其他空间"))
+
+                let cg = CGWindowListCreateImage(.null, .optionIncludingWindow, wid, [.boundsIgnoreFraming])
+                    ?? CGWindowListCreateImage(.null, .optionIncludingWindow, wid, [])
+                let cgs = cgsCaptureWindow(wid)
+                if describe(cg).contains("✅") { cgOK += 1 }
+                if describe(cgs).contains("✅") { cgsOK += 1 }
+
+                out("\(state.padded(11))\(String(wid).padded(9))"
+                    + "\(describe(cg).padded(27))\(describe(cgs).padded(27))"
+                    + "\(app.localizedName ?? "?") — \(s.title.isEmpty ? "（无标题）" : s.title)")
+            }
+        }
+        out("")
+        out("窗口总数: \(total)   CGWindowList 抓到内容: \(cgOK)   CGSHWCapture 抓到内容: \(cgsOK)")
+        Log.ensureDirectory()
+        try? capTestBuffer.write(toFile: capTestLogPath, atomically: true, encoding: .utf8)
+    }
+
+    private static func describe(_ image: CGImage?) -> String {
+        guard let image else { return "nil" }
+        guard image.width > 1, image.height > 1 else { return "\(image.width)×\(image.height) 过小" }
+        return "\(image.width)×\(image.height) \(image.isBlank ? "❌空白" : "✅有内容")"
+    }
+
+    // MARK: - --identtest（校验 AXUIElement 的身份语义）
+
+    /// 整个窗口模型的身份基础是「同一个窗口在多次枚举中拿到的 AXUIElement 相等且哈希一致」。
+    /// 若不成立，字典查找会失配，同一个窗口会被当成两个，表现为
+    /// **两张缩略图一样、标题却不同的卡片**。这里直接验证该假设。
+    static func identityTest() {
+        guard requireAccessibility() else { return }
+        AXWorker.shared.start()
+
+        var problems = 0
+        for app in regularApps() {
+            let pid = app.processIdentifier
+            let axApp = AXUIElementCreateApplication(pid)
+            axApp.setMessagingTimeout(0.25)
+
+            let first = axApp.axWindows() ?? []
+            let second = axApp.axWindows() ?? []
+            guard !first.isEmpty else { continue }
+
+            var line = "\(app.localizedName ?? "?") [pid \(pid)]  \(first.count) vs \(second.count) 个窗口"
+
+            // 同一次枚举内是否有重复元素
+            if Set(first).count != first.count {
+                line += "  ⚠️ 单次枚举内有重复元素"
+                problems += 1
+            }
+            // 两次枚举之间：相等性与哈希是否一致
+            for a in first {
+                guard let b = second.first(where: { $0.cgWindowID != nil && $0.cgWindowID == a.cgWindowID })
+                else { continue }
+                if a != b {
+                    line += "  ❌ 同一窗口两次枚举不相等 (wid=\(a.cgWindowID.map(String.init) ?? "—"))"
+                    problems += 1
+                } else if a.hashValue != b.hashValue {
+                    line += "  ❌ 相等但哈希不同 (wid=\(a.cgWindowID.map(String.init) ?? "—"))"
+                    problems += 1
+                }
+            }
+            // kAXFocusedWindow 返回的元素能否在 kAXWindows 里找到
+            // —— MRU 的更新完全依赖这个匹配，匹配不上就永远不会重排
+            if let focused = axApp.elementAttribute(kAXFocusedWindowAttribute) {
+                if first.contains(focused) {
+                    line += "  focused✓"
+                } else {
+                    line += "  ❌ focused 元素不在窗口列表里 (wid=\(focused.cgWindowID.map(String.init) ?? "—"))"
+                    problems += 1
+                }
+            } else {
+                line += "  ⚠️ 读不到 kAXFocusedWindow"
+            }
+            // 不同 AX 元素是否共用同一个 CGWindowID
+            let ids = first.compactMap(\.cgWindowID)
+            if Set(ids).count != ids.count {
+                line += "  ❌ 多个 AX 窗口共用同一个 CGWindowID"
+                problems += 1
+            }
+            // 远程 token 暴力枚举拿到的元素是否与列表元素相等。
+            // 不相等不算错（实测 WeChat 就不相等），AppRecord.merge 按 CGWindowID 去重兜底；
+            // 但若连 wid 都对不上，补发现就会失效，那才是问题。
+            if let brute = AXUIElement.windowsByBruteForce(pid: pid) {
+                let byID = Dictionary(brute.compactMap { e in e.cgWindowID.map { ($0, e) } },
+                                      uniquingKeysWith: { a, _ in a })
+                for a in first {
+                    guard let wid = a.cgWindowID else { continue }
+                    if let b = byID[wid] {
+                        if a != b { line += "  ⚠️ token 元素≠列表元素 (wid=\(wid))，靠 wid 去重" }
+                    } else {
+                        line += "  ❌ 暴力枚举找不到 wid=\(wid)"
+                        problems += 1
+                    }
+                }
+                line += "  暴力枚举\(brute.count)窗"
+            } else {
+                line += "  ⚠️ 暴力枚举超时"
+            }
+            print(line)
+        }
+        print("")
+        print(problems == 0 ? "✅ AXUIElement 身份语义正常，可安全用作字典键"
+                            : "❌ 发现 \(problems) 处身份问题")
+    }
+
+    // MARK: - --mrutest（MRU 不变量回归测试）
+
+    /// 用手工构造的快照喂**真实的** `WindowStore` 对账逻辑，不做任何 AX 调用，
+    /// 无需辅助功能权限。假窗口的 wid 取 99 万段，不会命中 SpaceProbe 的真实 level 表。
+    ///
+    /// 覆盖的全是踩过坑的不变量：nil ≠ 空数组、缺席容忍轮数、
+    /// 误删后重新出现要恢复原 MRU 位次（墓碑）而不是追加到末尾。
+    /// 改 `WindowStore` / 对账逻辑后必须跑这个。
+    static func mruTest() {
+        var failed = 0
+        func expect(_ cond: Bool, _ what: String) {
+            print("\(cond ? "✓" : "❌") \(what)")
+            if !cond { failed += 1 }
+        }
+
+        let store = WindowStore.shared
+        let record = AppRecord(runningApp: .current)
+
+        func snapshot(_ n: Int, _ title: String) -> AXWindowSnapshot {
+            AXWindowSnapshot(element: AXUIElementCreateApplication(pid_t(99_900 + n)),
+                             title: title,
+                             role: kAXWindowRole,
+                             subrole: kAXStandardWindowSubrole,
+                             minimized: false,
+                             fullscreen: false,
+                             frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                             windowID: CGWindowID(990_000 + n),
+                             hasMinimizeButton: true,
+                             hasCloseButton: true)
+        }
+        let a = snapshot(1, "A"), b = snapshot(2, "B"), c = snapshot(3, "C")
+        func titles() -> [String] { store.mru.map(\.title) }
+
+        // `gone`：CGWindowList 也看不到任何窗口（真正的缺席）；下面显式传入，不让测试碰真实的 CG 世界
+        let gone: Set<CGWindowID> = []
+
+        // 建立初始 MRU：[A, B, C]（A = 最近使用，对应「前台是 Orca」的场景）
+        store.applySnapshots([a, b, c], to: record, liveWindowIDs: gone)
+        for s in [c, b, a] { record.window(for: s.element).map { store.touch($0) } }
+        expect(titles() == ["A", "B", "C"], "初始顺序 [A,B,C]，实际 \(titles())")
+
+        // 不变量 2：nil = 读取失败，一个都不能删
+        store.applySnapshots(nil, to: record, liveWindowIDs: gone)
+        expect(titles() == ["A", "B", "C"], "nil 快照不删除任何窗口")
+
+        // 缺席容忍：连续 2 轮「读取成功但没出现」仍保留（Electron 瞬时空列表就是这个通道）
+        store.applySnapshots([b, c], to: record, liveWindowIDs: gone)
+        expect(titles() == ["A", "B", "C"], "缺席 1 轮后 A 仍在原位，实际 \(titles())")
+        store.applySnapshots([b, c], to: record, liveWindowIDs: gone)
+        expect(titles() == ["A", "B", "C"], "缺席 2 轮后 A 仍在原位，实际 \(titles())")
+
+        // 回归一轮 → missCount 清零，重新计数
+        store.applySnapshots([a, b, c], to: record, liveWindowIDs: gone)
+        expect(titles() == ["A", "B", "C"], "回归后顺序不变，实际 \(titles())")
+        store.applySnapshots([b, c], to: record, liveWindowIDs: gone)
+        expect(titles() == ["A", "B", "C"], "计数已清零：再缺席 1 轮仍不删")
+
+        // 连续 3 轮缺席：删除（对账清理陈旧条目的存在意义），但必须立墓碑
+        store.applySnapshots([b, c], to: record, liveWindowIDs: gone)
+        store.applySnapshots([b, c], to: record, liveWindowIDs: gone)
+        expect(titles() == ["B", "C"], "连续 3 轮缺席后 A 被移除，实际 \(titles())")
+
+        // 核心回归（Orca 排到末尾的 bug）：重新出现时恢复原位次，而不是追加到末尾
+        store.applySnapshots([a, b, c], to: record, liveWindowIDs: gone)
+        expect(titles() == ["A", "B", "C"], "A 重新出现后恢复原位次 0，实际 \(titles())")
+
+        // 真正的新窗口没有墓碑，仍追加到末尾
+        let d = snapshot(4, "D")
+        store.applySnapshots([a, b, c, d], to: record, liveWindowIDs: gone)
+        expect(titles() == ["A", "B", "C", "D"], "全新窗口 D 追加到末尾，实际 \(titles())")
+
+        // 其他 Space：AX 列表里没有 A，但 CGWindowList 仍看得到它 → 无论多少轮都不算缺席
+        //（全屏视频窗口「时隐时现」的根因：kAXWindows 不返回其他 Space 上的窗口）
+        let aOnOtherSpace: Set<CGWindowID> = [a.windowID!]
+        for _ in 0..<5 { store.applySnapshots([b, c, d], to: record, liveWindowIDs: aOnOtherSpace) }
+        expect(titles() == ["A", "B", "C", "D"], "A 在其他 Space（CG 可见）缺席 5 轮仍保留，实际 \(titles())")
+
+        // 同一 CGWindowID 以不相等的 AX 元素出现（WeChat 实测）：视作同一窗口，不建第二条
+        var twin = snapshot(9, "A′")
+        twin = AXWindowSnapshot(element: twin.element, title: "A′", role: twin.role, subrole: twin.subrole,
+                                minimized: false, fullscreen: false, frame: twin.frame,
+                                windowID: a.windowID, hasMinimizeButton: true, hasCloseButton: true)
+        store.applySnapshots([twin, b, c, d], to: record, liveWindowIDs: gone)
+        expect(titles() == ["A′", "B", "C", "D"], "同 wid 的孪生元素合并进 A（标题随之更新）而非新增，实际 \(titles())")
+        expect(store.mru.filter { $0.cgWindowID == a.windowID }.count == 1, "同 wid 只有一条记录")
+
+        print("")
+        print(failed == 0 ? "✅ MRU 不变量全部通过" : "❌ \(failed) 项断言失败")
+        if failed > 0 { exit(1) }
+    }
+
+    // MARK: - 共用
+
+    private static func requireAccessibility() -> Bool {
+        guard Permissions.accessibilityGranted else {
+            print("""
+            ✗ 未获得「辅助功能」权限，无法枚举窗口。
+
+            请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 SwiftAltTab，
+            然后重新运行本命令。
+            """)
+            return false
+        }
+        return true
+    }
+
+    private static func regularApps() -> [NSRunningApplication] {
+        let myPID = getpid()
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.processIdentifier != myPID }
+            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+    }
+
+    /// 并发枚举所有 app。诊断模式给足 3 秒预算（正常运行时是 0.35 秒）。
+    /// 走与运行时相同的 `AppRecord.enumerateBlocking`，所以其他 Space 上的窗口也会被补发现。
+    private static func observeAll(_ apps: [NSRunningApplication]) -> [pid_t: [AXWindowSnapshot]] {
+        let live = SpaceProbe.liveWindowIDs()
+        let tasks = apps.map { app -> (key: pid_t, work: () -> [AXWindowSnapshot]) in
+            let pid = app.processIdentifier
+            let record = AppRecord(runningApp: app)
+            return (key: pid, work: { record.enumerateBlocking(candidates: live[pid] ?? []) ?? [] })
+        }
+        return AXWorker.runConcurrentlyBlocking(tasks, budget: 3.0)
+    }
+}
+
+private extension String {
+    /// 按显示宽度右侧补空格（CJK 字符按 2 列计），让诊断输出能对齐
+    func padded(_ width: Int) -> String {
+        let displayWidth = reduce(0) { $0 + ($1.isASCII ? 1 : 2) }
+        return self + String(repeating: " ", count: max(0, width - displayWidth))
+    }
+}
