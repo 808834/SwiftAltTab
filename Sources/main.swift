@@ -16,11 +16,15 @@ if CommandLine.arguments.contains("--reconcile") {
     exit(0)
 }
 if CommandLine.arguments.contains("--dump-mru") {
-    try? FileManager.default.removeItem(atPath: AppDelegate.dumpPath)
+    let responsePath = AppDelegate.dumpPath
+    try? FileManager.default.removeItem(atPath: responsePath)
     DistributedNotificationCenter.default().postNotificationName(
-        AppDelegate.dumpNotification, object: nil, userInfo: nil, deliverImmediately: true)
+        AppDelegate.dumpNotification,
+        object: nil,
+        userInfo: ["responsePath": responsePath],
+        deliverImmediately: true)
     Thread.sleep(forTimeInterval: 0.6)
-    print((try? String(contentsOfFile: AppDelegate.dumpPath, encoding: .utf8))
+    print((try? String(contentsOfFile: responsePath, encoding: .utf8))
           ?? "未收到响应 —— SwiftAltTab 没在运行？")
     exit(0)
 }

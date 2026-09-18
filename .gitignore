@@ -6,6 +6,9 @@
 build/
 build.log
 
+# 用于研究 macOS 窗口机制的上游参考仓库；不属于 SwiftAltTab 源码
+alt-tab-macos/
+
 .DS_Store
 
 # 开发流程配置，不随仓库分发

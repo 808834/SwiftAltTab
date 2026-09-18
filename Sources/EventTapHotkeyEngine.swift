@@ -19,6 +19,8 @@ final class EventTapHotkeyEngine: HotkeyEngine {
     private var healthTimer: Timer?
     /// 本次会话正在「持有」的修饰键（通常是 Option）
     private var activeHold: CGEventFlags = []
+    /// 防止用户切换后每个事件都重复触发取消
+    private var wasActiveConsoleUser = true
 
     /// tap 彻底不可用时通知上层降级
     var onFailure: (() -> Void)?
@@ -66,6 +68,7 @@ final class EventTapHotkeyEngine: HotkeyEngine {
         source = nil
         tap = nil
         activeHold = []
+        wasActiveConsoleUser = true
     }
 
     deinit { stop() }
@@ -104,6 +107,19 @@ final class EventTapHotkeyEngine: HotkeyEngine {
         let flags = event.flags
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let visible = isPanelVisible()
+
+        // CGEventTap 是 session 级别的；快速用户切换时，其他用户的实例
+        // 也可能收到同一份键盘事件。非当前 console 用户只旁路事件，绝不
+        // 打开面板、确认切换或吞掉前台应用的键盘输入。
+        guard ActiveConsoleSession.belongsToCurrentUser() else {
+            activeHold = []
+            if visible && wasActiveConsoleUser {
+                onEvent?(.abort)
+            }
+            wasActiveConsoleUser = false
+            return Unmanaged.passUnretained(event)
+        }
+        wasActiveConsoleUser = true
 
         switch type {
         case .flagsChanged:

@@ -26,15 +26,27 @@ func CGSCopySpacesForWindows(_ connection: CGSConnectionID,
                              _ mask: Int32,
                              _ windowIDs: CFArray) -> Unmanaged<CFArray>?
 
+/// WindowServer 对窗口 Space 归属的回答。
+///
+/// `CGSCopySpacesForWindows` 是私有 API，也会暂时拿不到结果。不能把这种「不知道」
+/// 降格为「明确不属于任何 Space」，否则一次 WindowServer 抖动就会触发窗口删除。
+enum CGSSpaceMembership {
+    case belongsToSpace
+    case noSpace
+    case unknown
+}
+
 /// 窗口是否归属于**任何一个** Space。
 ///
 /// 这是区分「在别的 Space 上」与「根本不在任何 Space 上（orderOut 的隐形窗口）」的唯一办法：
 /// `CGWindowListCopyWindowInfo(.optionAll)` 两种都会列出，`kAXWindows` 两种都不列。
 /// 实测：真实窗口（含最小化的）都归属某个 Space（桌面 = 1，全屏 Space 是大号 ID），
 /// 而 WeChat 的隐藏窗、IINA 关掉的对话框、各种 500×500 辅助窗一律是空数组。
-func cgsWindowBelongsToAnySpace(_ windowID: CGWindowID) -> Bool {
-    guard let raw = CGSCopySpacesForWindows(CGSMainConnectionID(), 7, [windowID] as CFArray) else { return false }
-    return CFArrayGetCount(raw.takeRetainedValue()) > 0
+func cgsWindowSpaceMembership(_ windowID: CGWindowID) -> CGSSpaceMembership {
+    guard let raw = CGSCopySpacesForWindows(CGSMainConnectionID(), 7, [windowID] as CFArray) else {
+        return .unknown
+    }
+    return CFArrayGetCount(raw.takeRetainedValue()) > 0 ? .belongsToSpace : .noSpace
 }
 
 enum CGSCaptureOption {

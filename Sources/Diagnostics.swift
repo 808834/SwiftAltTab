@@ -13,7 +13,7 @@ enum Diagnostics {
         guard requireAccessibility() else { return }
 
         AXWorker.shared.start()
-        let probe = SpaceProbe.probe()
+        let probe = SpaceProbe.probeForDiagnostics()
         let apps = regularApps()
         let results = observeAll(apps)
 
@@ -69,7 +69,7 @@ enum Diagnostics {
         guard requireAccessibility() else { return }
 
         AXWorker.shared.start()
-        let probe = SpaceProbe.probe()
+        let probe = SpaceProbe.probeForDiagnostics()
         let apps = regularApps()
         let results = observeAll(apps)
 
@@ -114,7 +114,7 @@ enum Diagnostics {
         guard requireAccessibility() else { return }
 
         AXWorker.shared.start()
-        let probe = SpaceProbe.probe()
+        let probe = SpaceProbe.probeForDiagnostics()
         let apps = regularApps()
         let results = observeAll(apps)
 
@@ -212,8 +212,8 @@ enum Diagnostics {
                 problems += 1
             }
             // 远程 token 暴力枚举拿到的元素是否与列表元素相等。
-            // 不相等不算错（实测 WeChat 就不相等），AppRecord.merge 按 CGWindowID 去重兜底；
-            // 但若连 wid 都对不上，补发现就会失效，那才是问题。
+            // 不相等不算错（实测 WeChat 就不相等），AppRecord.merge 优先按 CGWindowID 去重；
+            // 没有 wid 时只会走极保守的结构签名兜底，所以 wid 对不上意味着补发现能力会明显降级。
             if let brute = AXUIElement.windowsByBruteForce(pid: pid) {
                 let byID = Dictionary(brute.compactMap { e in e.cgWindowID.map { ($0, e) } },
                                       uniquingKeysWith: { a, _ in a })
@@ -288,7 +288,7 @@ enum Diagnostics {
         store.applySnapshots([b, c], to: record, liveWindowIDs: gone)
         expect(titles() == ["A", "B", "C"], "缺席 2 轮后 A 仍在原位，实际 \(titles())")
 
-        // 回归一轮 → missCount 清零，重新计数
+        // 回归一轮 → reducer 的缺席计数清零，重新计数
         store.applySnapshots([a, b, c], to: record, liveWindowIDs: gone)
         expect(titles() == ["A", "B", "C"], "回归后顺序不变，实际 \(titles())")
         store.applySnapshots([b, c], to: record, liveWindowIDs: gone)
@@ -353,7 +353,7 @@ enum Diagnostics {
     /// 并发枚举所有 app。诊断模式给足 3 秒预算（正常运行时是 0.35 秒）。
     /// 走与运行时相同的 `AppRecord.enumerateBlocking`，所以其他 Space 上的窗口也会被补发现。
     private static func observeAll(_ apps: [NSRunningApplication]) -> [pid_t: [AXWindowSnapshot]] {
-        let live = SpaceProbe.liveWindowIDs()
+        let live = SpaceProbe.liveWindowIDsForDiagnostics()
         let tasks = apps.map { app -> (key: pid_t, work: () -> [AXWindowSnapshot]) in
             let pid = app.processIdentifier
             let record = AppRecord(runningApp: app)

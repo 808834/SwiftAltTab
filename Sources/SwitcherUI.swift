@@ -23,7 +23,8 @@ final class WindowCardView: NSView {
     static let maxThumbWidth: CGFloat = 290
     static let defaultThumbnailHeight: CGFloat = 150
 
-    let entry: AXWindow
+    /// 呼出面板时冻结的展示数据；不直接保留可变的 AXWindow。
+    let entry: SwitcherSession.Card
 
     private let thumbClip = NSView()
     private let imageView = NSImageView()
@@ -55,7 +56,7 @@ final class WindowCardView: NSView {
                height: Self.vPadding * 2 + Self.titleHeight + Self.titleGap + thumbnailHeight)
     }
 
-    init(entry: AXWindow) {
+    init(entry: SwitcherSession.Card) {
         self.entry = entry
         super.init(frame: .zero)
 
@@ -163,9 +164,9 @@ final class WindowCardView: NSView {
     }
 
     private func loadThumbnail() {
-        let targetID = entry.cgWindowID
+        let targetID = entry.windowID
         ThumbnailStore.shared.thumbnail(for: targetID) { [weak self] windowID, image in
-            guard let self, windowID == self.entry.cgWindowID, let image else { return }
+            guard let self, windowID == targetID, let image else { return }
             self.imageView.image = image
             self.needsLayout = true
         }

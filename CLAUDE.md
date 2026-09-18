@@ -41,7 +41,7 @@ open build/SwiftAltTab.app --args --captest      # 两种截图 API 的实测对
 open build/SwiftAltTab.app --args --export-panel # 面板渲染图（改 UI 后用它核对布局）
 
 # 全部运行产物都在这个目录（按用户隔离，早期写 /tmp 会在多用户下互相抢占）
-#   SwiftAltTab.log  运行日志      mru.txt   MRU 转储
+#   SwiftAltTab.log  运行日志      mru-<请求PID>.txt   MRU 转储
 #   captest.txt      截图能力实测   panel.png 面板渲染图
 tail -f ~/Library/Logs/SwiftAltTab/SwiftAltTab.log
 ```
@@ -72,10 +72,15 @@ codesign -d --requirements - build/SwiftAltTab.app   # 核对：应含 certifica
 数据流是单向的，跨文件理解的关键在这里：
 
 ```
-CGEventTap ─→ HotkeyEvent ─→ SwitcherController（状态机）
-                                    │  取快照
+CGEventTap ─→ HotkeyEvent ─→ SwitcherController（展示与输入）
+                                    │  开始 / 结束展示周期
                                     ↓
-                              WindowStore（MRU 唯一真相源，主线程限定）
+                              SwitcherSession（冻结排序 / 展示快照 / 对账 / 确认）
+                                    ↓
+                              WindowStore（观测与编排层，主线程限定）
+                                    │ 纯状态变换
+                                    ↓
+                              WindowReducer（MRU / 墓碑 / 缺席计数 / 对账代次）
                                     ↑ 增量事件
                        AppRecord（每 app 的 AX 上下文 + AXObserver）
                                     ↑ 后台 AX 调用
@@ -89,13 +94,16 @@ CGEventTap ─→ HotkeyEvent ─→ SwitcherController（状态机）
 **窗口模型**：窗口身份与属性以 AX 为准，但 AX 有一个盲区 —— **`kAXWindows` 只返回当前 Space 上的
 窗口和最小化窗口**，其他 Space（含全屏 Space）上的窗口被静默省略，返回的还是「成功、空列表」
 （2026-08 两侧实测：在桌面时 IINA 的全屏窗 AX=0；切进全屏 Space 后反过来桌面上所有应用 AX=0）。
-所以 `SpaceProbe` 有两个职责：`probe()` 用 `.optionOnScreenOnly` 回答「哪些在当前空间」及 z-order；
-`liveWindowIDs()` 用 `.optionAll` + `CGSCopySpacesForWindows` 回答「跨 Space 还活着的窗口」——
-对账时 AX 没列但这里有的不算缺席；这里有而模型不认识的，交给 `AppRecord.enumerateBlocking`
-用远程 token 暴力枚举把 AX 元素找出来（同一窗口可能以**不相等**的元素出现，`merge` 按 CGWindowID 去重）。
+所以 `SpaceProbe` 在专用队列上合并读取：`cached()` 只读上一份结果，`refresh()` 交付同一轮
+`.optionOnScreenOnly` 的可见/z-order 与 `.optionAll` + `CGSCopySpacesForWindows` 的跨 Space 存活三态。
+对账时 AX 没列但 CG 确认仍在 Space 的不算缺席；CGS 不可回答时也只能延后删除。这里有而模型不认识的，交给 `AppRecord.enumerateBlocking`
+用远程 token 暴力枚举把 AX 元素找出来（同一窗口可能以**不相等**的元素出现；`AppRecord` 以 CGWindowID
+归并，拿不到 wid 时只接受唯一、结构签名和 frame 都一致的候选，并延迟清理旧 alias）。
 
 **UI**：`SwitcherController` 只是状态机 + 面板装配；`SwitcherUI` 提供卡片与扁平网格。
-列表是平铺 MRU（不按应用分组 —— 分组会打断 MRU 顺序，两者语义冲突）。
+列表是平铺 MRU（不按应用分组 —— 分组会打断 MRU 顺序，两者语义冲突）。`SwitcherSession`
+在展示开始时把标题、窗口号、尺寸和显示状态冻结成不可变卡片；控制器仅回传所选下标，运行时
+`AXWindow` 的解析与有效性检查留在会话中，因此面板期间的 AX 对账不会把已画出的卡片改成另一版窗口。
 
 ## 必须遵守的不变量
 
@@ -109,10 +117,11 @@ CGEventTap ─→ HotkeyEvent ─→ SwitcherController（状态机）
    把失败当成空会误删该应用全部窗口，下一轮再加回来时被追加到 MRU 末尾，
    表现为「刚用过的窗口跑到最后一个」。`applySnapshots` 收到 nil 时**一个都不能删**。
    而且 **`[]` 也不等于「窗口没了」**：窗口在别的 Space 上时 AX 就是返回 `[]`，
-   必须再问 `SpaceProbe.liveWindowIDs()`，CG 还看得到的一律不算缺席（否则全屏视频窗口会时隐时现）。
+   必须使用同轮 `SpaceProbe.refresh()` 的存活快照：CG 明确仍在 Space 的不算缺席，CGS 无法回答
+   也不算缺席（否则全屏视频窗口会时隐时现，或 WindowServer 短暂故障时误删）。
 
 3. **`insertIfNeeded` 默认追加到末尾。** 任何「先删后加」的路径都会丢失 MRU 位置。
-   删除前先想清楚是不是真的该删；missCount 容忍两轮缺席，`removeWindow` 会立墓碑
+   删除前先想清楚是不是真的该删；`WindowReducer` 容忍两轮可信缺席，`removeWindow` 会立墓碑
    （pid+CGWindowID → 原位次），窗口回归时恢复原位而不是追加。
    背景：自带无障碍实现的应用（Electron 的 Orca/Edge、JVM 的 IDEA）重负载下会
    **快速返回错误答案**（瞬时空窗口列表/元素失效）；慢速超时有 nil 判定和 0.35s
@@ -127,8 +136,9 @@ CGEventTap ─→ HotkeyEvent ─→ SwitcherController（状态机）
    第二条不可省 —— 大量应用把普通文档窗口的 subrole 报成 `AXDialog`，只按 subrole 过滤会误杀；
    而真正的模态对话框没有最小化按钮。改规则前先跑 `--diagnose` 看真实数据。
 
-7. **面板可见期间 `freezeOrdering = true`**，否则自身的切换动作会实时重排列表导致光标跳动。
-   注意 `touch()` 里 `insertIfNeeded` 在 freeze 检查**之前**执行。
+7. **面板可见期间 `freezeOrdering = true` 且使用不可变展示快照**，否则自身的切换动作会实时重排
+   列表导致光标跳动，或使一张卡片的标题、缩略图和窗口号来自不同的对账版本。控制器只能回传快照
+   下标，不能持有 `AXWindow` 决定激活目标。注意 `touch()` 里 `insertIfNeeded` 在 freeze 检查**之前**执行。
 
 8. **AXObserver 的 refcon 只塞 pid 整数，绝不塞对象指针**，避免 AppRecord 释放后回调悬垂。
 

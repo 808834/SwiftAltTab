@@ -79,6 +79,7 @@ final class CarbonHotkeyEngine: HotkeyEngine {
     deinit { stop() }
 
     private func hotKeyFired(id: UInt32) {
+        guard ActiveConsoleSession.belongsToCurrentUser() else { return }
         guard let action = actionsByID[id] else { return }
         // 面板已打开时，Tab 由下面的 local monitor 处理。
         // 不加这个守卫，Carbon 回调与 local monitor 会双触发，导致 Tab 一次跳两格。
@@ -90,6 +91,7 @@ final class CarbonHotkeyEngine: HotkeyEngine {
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isPanelVisible() else { return event }
+            guard ActiveConsoleSession.belongsToCurrentUser() else { return event }
             let keyCode = Int64(event.keyCode)
 
             // 面板打开时的 Tab 由这里处理（Carbon 回调已被守卫挡住）

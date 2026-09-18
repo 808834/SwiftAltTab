@@ -70,26 +70,27 @@ struct AXWindowSnapshot {
 
 /// 一个真实窗口。
 ///
-/// **身份 = `AXUIElement`**（Swift 里它自带 Hashable/Equatable）。
-/// 不用 CGWindowID 做身份，因为少数窗口通过私有 API 也取不到 CGWindowID。
+/// 身份由 `AppRecord` 管理：通常以 AXUIElement 为准，但同一个物理 wid 可以短暂拥有多个
+/// 不相等的 AX element。`axElement` 始终是最新可用于操作的代表，别名关系藏在 AppRecord 内。
 final class AXWindow {
-    let axElement: AXUIElement
+    private(set) var axElement: AXUIElement
     let pid: pid_t
     let runningApp: NSRunningApplication
 
     /// 可能为 nil；仅用于截图与 Space 判定，取不到时降级为图标占位
     private(set) var cgWindowID: CGWindowID?
 
+    /// 没有 CGWindowID 时用于保守 alias 判定的结构签名。它不参与 UI，仅留在身份模块内部。
+    private(set) var role: String?
+    private(set) var subrole: String?
+    private(set) var hasMinimizeButton: Bool
+    private(set) var hasCloseButton: Bool
     var title: String
     var isMinimized: Bool
     var isFullscreen: Bool
     var frame: CGRect
     /// 每次呼出面板前由 `SpaceProbe` 刷新
     var isOnCurrentSpace: Bool = true
-    /// 连续多少轮「读取成功但没出现」。用于容忍 AX 偶发抖动，
-    /// 只有连续缺席才真正删除，避免删了又加导致窗口被追加到 MRU 末尾。
-    var missCount = 0
-
     var appName: String { runningApp.localizedName ?? "?" }
     var appIcon: NSImage? { runningApp.icon }
 
@@ -109,6 +110,10 @@ final class AXWindow {
         self.pid = runningApp.processIdentifier
         self.runningApp = runningApp
         self.cgWindowID = snapshot.windowID
+        self.role = snapshot.role
+        self.subrole = snapshot.subrole
+        self.hasMinimizeButton = snapshot.hasMinimizeButton
+        self.hasCloseButton = snapshot.hasCloseButton
         self.title = snapshot.title
         self.isMinimized = snapshot.minimized
         self.isFullscreen = snapshot.fullscreen
@@ -117,6 +122,10 @@ final class AXWindow {
 
     /// 用新一轮枚举结果更新可变字段
     func apply(_ snapshot: AXWindowSnapshot) {
+        role = snapshot.role
+        subrole = snapshot.subrole
+        hasMinimizeButton = snapshot.hasMinimizeButton
+        hasCloseButton = snapshot.hasCloseButton
         title = snapshot.title
         isMinimized = snapshot.minimized
         isFullscreen = snapshot.fullscreen
@@ -126,6 +135,36 @@ final class AXWindow {
         // 一旦记住了过期的号，缩略图就会去抓另一个窗口的画面——
         // 表现就是「两张卡片缩略图一样、标题却不同」。
         if let id = snapshot.windowID { cgWindowID = id }
+    }
+
+    /// 新一轮 AX 枚举可能为同一 wid 交付另一个 element（WeChat 的 remote-token 路径实测如此）。
+    /// 以后激活应优先使用当前枚举可达的代表，过期 element 仍由 AppRecord 留作通知别名。
+    func adopt(_ element: AXUIElement) {
+        axElement = element
+    }
+
+    /// 两侧都拿不到 CGWindowID 时的最后一道 alias 兜底。
+    ///
+    /// 同标题绝不够：IDE 的 Untitled、浏览器空标签、Electron 多窗口都很常见。这里要求角色、按钮能力、
+    /// 最小化/全屏状态和 frame 都一致；调用方还必须确认全 app 只有一个候选，才允许合并。
+    func isConservativeAliasCandidate(for snapshot: AXWindowSnapshot) -> Bool {
+        guard cgWindowID == nil, snapshot.windowID == nil,
+              title == snapshot.title,
+              role == snapshot.role,
+              subrole == snapshot.subrole,
+              hasMinimizeButton == snapshot.hasMinimizeButton,
+              hasCloseButton == snapshot.hasCloseButton,
+              isMinimized == snapshot.minimized,
+              isFullscreen == snapshot.fullscreen else { return false }
+        return approximatelySameFrame(frame, snapshot.frame)
+    }
+
+    private func approximatelySameFrame(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        let tolerance: CGFloat = 1
+        return abs(lhs.origin.x - rhs.origin.x) <= tolerance
+            && abs(lhs.origin.y - rhs.origin.y) <= tolerance
+            && abs(lhs.size.width - rhs.size.width) <= tolerance
+            && abs(lhs.size.height - rhs.size.height) <= tolerance
     }
 }
 

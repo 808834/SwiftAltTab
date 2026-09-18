@@ -12,13 +12,13 @@ final class SwitcherController: NSObject {
 
     private let input = InputCoordinator()
     private let watchdog = ModifierWatchdog()
+    private let session = SwitcherSession.shared
 
     private var panel: SwitcherPanel?
     private var grid: WindowGridView?
     private var scrollView: NSScrollView?
     private var cards: [WindowCardView] = []
     private var selectedIndex = 0
-    private var previousFrontmost: NSRunningApplication?
     /// `holdReleased` 可能同时来自 event tap 和 watchdog，用它保证 confirm 只跑一次
     private var confirmGuard = false
 
@@ -37,7 +37,8 @@ final class SwitcherController: NSObject {
 
         watchdog.onReleased = { [weak self] in self?.confirm() }
 
-        // 切 Space 时面板必须撤掉，否则会残留在旧空间
+        // 切 Space 时面板必须撤掉，否则会残留在旧空间。这里绝不能重新激活呼出前的 app：
+        // Space 切换正是用户主动离开它的信号。
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.cancel() }
@@ -121,32 +122,27 @@ final class SwitcherController: NSObject {
     private func confirm() {
         guard isVisible, !confirmGuard else { return }
         confirmGuard = true
-        let target = cards.indices.contains(selectedIndex) ? cards[selectedIndex].entry : nil
+        let targetIndex = cards.indices.contains(selectedIndex) ? selectedIndex : nil
         hidePanel()
-        if let target { WindowStore.shared.activate(target) }
+        session.finish(selecting: targetIndex)
     }
 
     private func cancel() {
         guard isVisible else { return }
         confirmGuard = true
         hidePanel()
-        previousFrontmost?.activate(options: [.activateIgnoringOtherApps])
+        session.finish(selecting: nil)
     }
 
     // MARK: - 呼出
 
     private func show(forward: Bool, hold: CGEventFlags) {
-        guard WindowStore.shared.isReady else {
+        let start = session.begin()
+        guard case let .ready(windows) = start else {
             // 权限还没到位，引导用户
-            OnboardingWindowController.shared.show()
+            if case .unavailable = start { OnboardingWindowController.shared.show() }
             return
         }
-        let windows = WindowStore.shared.snapshotForSwitcher()
-        guard windows.count > 1 else { return }
-
-        previousFrontmost = NSWorkspace.shared.frontmostApplication
-        // 面板显示期间冻结 MRU，否则自身的切换动作会实时重排列表
-        WindowStore.shared.freezeOrdering = true
         isVisible = true
         confirmGuard = false
 
@@ -165,7 +161,7 @@ final class SwitcherController: NSObject {
 
     // MARK: - 面板构建
 
-    private func buildPanel(windows: [AXWindow]) {
+    private func buildPanel(windows: [SwitcherSession.Card]) {
         let screen = targetScreen()
         let visible = screen.visibleFrame
         let pad: CGFloat = 16
@@ -295,7 +291,6 @@ final class SwitcherController: NSObject {
     private func hidePanel() {
         watchdog.stop()
         isVisible = false
-        WindowStore.shared.freezeOrdering = false
         cards = []
         grid = nil
         scrollView = nil
@@ -308,10 +303,6 @@ final class SwitcherController: NSObject {
             panel.animator().alphaValue = 0
         } completionHandler: {
             panel.orderOut(nil)
-        }
-        // 面板关闭后顺手对账一次，让下次呼出的列表是最新的
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            WindowStore.shared.reconcileAll()
         }
     }
 

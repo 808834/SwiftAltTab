@@ -37,15 +37,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 调试通道：收到分布式通知就把运行中实例的 MRU 写到文件。
     /// 排查「顺序不对」这类问题必须看**活着的进程**的状态 ——
     /// 再启动一个进程只会得到一份全新 bootstrap 出来的顺序，看不到真正的问题。
-    static let dumpNotification = Notification.Name("com.junru.SwiftAltTab.dumpMRU")
-    static let reconcileNotification = Notification.Name("com.junru.SwiftAltTab.reconcile")
-    static let dumpPath = Log.directory + "/mru.txt"
+    // DistributedNotificationCenter 是跨用户的；把通知名按用户名隔离，
+    // 避免另一登录用户的 SwiftAltTab 实例响应本用户的诊断命令。
+    private static let notificationScope = NSUserName()
+    static let dumpNotification = Notification.Name(
+        "com.junru.SwiftAltTab.dumpMRU.\(notificationScope)")
+    static let reconcileNotification = Notification.Name(
+        "com.junru.SwiftAltTab.reconcile.\(notificationScope)")
+
+    /// 默认路径仅供命令行请求方使用；实际响应路径通过通知 userInfo 传入，
+    /// 避免不同诊断请求共用固定的 MRU 转储文件。
+    static var dumpPath: String { Log.directory + "/mru-\(getpid()).txt" }
 
     private func setupDebugChannel() {
         DistributedNotificationCenter.default().addObserver(
             forName: Self.dumpNotification, object: nil, queue: .main
-        ) { _ in
-            try? WindowStore.shared.dumpMRU().write(toFile: Self.dumpPath,
+        ) { note in
+            let path = (note.userInfo?["responsePath"] as? String) ?? Self.dumpPath
+            try? WindowStore.shared.dumpMRU().write(toFile: path,
                                                     atomically: true, encoding: .utf8)
         }
         // 单独触发一次全量对账，用于隔离「对账是否会打乱 MRU 顺序」
