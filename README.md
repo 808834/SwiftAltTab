@@ -1,279 +1,186 @@
-# SwiftAltTab — macOS 原生 Alt-Tab 风格窗口切换器
+# SwiftAltTab — macOS 原生窗口切换器
 
-仿 Windows Alt+Tab：**按住 Option 呼出面板，Tab / 方向键循环窗口，松开 Option 或回车确认切换，Esc 取消**。
+仿 Windows Alt+Tab 的 macOS 窗口切换器：**按住 Option 呼出面板，Tab / 方向键循环窗口，松开 Option 或回车确认切换，Esc 取消**。
 
-核心手感与 Windows 一致：窗口按**最近使用顺序（MRU）**排列，面板默认选中**第 2 项**（也就是上一个窗口），
-所以「按住 Option 敲一下 Tab 再松开」= 回到上一个窗口，连续做就是在两个窗口之间来回切。
+工程栈：纯 Swift + AppKit，`swiftc` 多文件直接编译（无 SPM、无 Xcode 工程），链接私有框架 `SkyLight`，仅面向 Apple Silicon（`arm64-apple-macos13.0+`）。代码与注释统一保持中文。
 
 ## 特性
 
-- 原生 Swift + AppKit 实现，零第三方依赖
-- 窗口数据来自**辅助功能（AX）API**，只列出真正的文档窗口 —— 工具栏、浮动面板、隐形窗口都被过滤掉
-- **MRU 排序**，通过 AXObserver 增量维护，切换过程中列表不会跳动；
-  顺序会持久化到 UserDefaults，**重启应用后依然保持最近使用顺序**
-- **精确切换到指定窗口**：自动恢复最小化窗口、自动切换到窗口所在的桌面空间，且只抬起目标窗口而非该应用的全部窗口
-- 覆盖所有窗口：当前空间 + 其他空间 + 最小化 + 已隐藏应用，四种状态各有角标区分
-- 毛玻璃悬浮面板 + 圆角卡片 + 缩略图预览；应用图标与窗口标题在预览图上方一行，
-  同一应用的多个窗口可分辨
-- 窗口多时自动换行，最多平铺 4 行，超出改为滚动，**不再截断列表**
-- 输入层用 **CGEventTap**：Option+Tab 不会漏进前台应用，松开 Option 的判定可靠；
-  缺少权限时自动降级为 Carbon 热键，授权后 2 秒内自动升级回来，无需重启
-- 菜单栏状态项（无 Dock 图标），含开机自启开关
-- 可安装到 `/Applications` 供本机所有用户使用，**其他用户无需重新授权**
-- 键盘导航：`Tab` 前进、`Shift+Tab` 后退、`←` `→` 在序列上前后移动、
-  `↑` `↓` 在网格的**行之间**移动、`1-9`/`0` 直达、`Esc` 取消、`Return` 确认
+- **按窗口 MRU 排序**：默认选中第 2 项（上一个窗口），`Option+Tab` 松开即在最近两个窗口间往返；通过 `AXObserver` 增量维护，顺序持久化到 `UserDefaults`，重启后保持。
+- **跨空间与全状态覆盖**：覆盖当前空间、其他桌面空间、最小化、已隐藏应用与全屏空间窗口（各有角标区分）；确认后自动恢复最小化、自动切换到目标空间，且**只抬起目标窗口**而非该应用的全部窗口。
+- **再次点击 Dock 图标最小化**（默认开启，可在菜单栏按用户切换）：普通左键点击前台应用的 Dock 图标，仅最小化当前桌面上的焦点普通窗口；若首次点击正在激活应用或恢复窗口，动画期内（`1.2 s` 内）再次点击同一图标会记住意图并在窗口可操作时立即最小化（中途切应用、按键或再次点击即取消）。启动、恢复、全屏窗口、右键、长按、拖动及带修饰键点击均保留系统原行为。
+- **可靠热键与无感降级**：主路径用 `CGEventTap` 拦截 `Option+Tab` 并检测松开 `Option`；缺少辅助功能权限时自动降级为 Carbon 热键 + `ModifierWatchdog` 免权限轮询，授权后 2 秒内自动热升级，无需重启。
+- **平铺预览面板**：毛玻璃圆角卡片 + 窗口缩略图预览，最多平铺 4 行，超出滚动；支持 `Tab` / `Shift+Tab`、`←` `→`、`↑` `↓`（跨行）、`1-9`/`0` 直达、`Return` 确认、`Esc` 取消。
+- **多用户开箱即用**：无 Dock 图标（菜单栏驻留），安装到 `/Applications` 后支持按用户独立开启开机自启，且本机其他用户共享系统级 TCC 授权，无需重复授权。
 
-## 系统要求
+> ⚠️ 本工具占用 `Option+Tab`。同时运行 **AltTab.app** 会产生热键冲突，请先退出 AltTab；热键异常时也请先排查 Karabiner-Elements、BetterAndBetter 等改键工具。
 
-macOS 13.0+（Apple Silicon）
+---
 
-## 构建
+## 构建、运行与安装
+
+`build.sh` 通过 `find Sources -name '*.swift'` 自动收集源文件，新增源码文件无需修改脚本。
 
 ```bash
-git clone https://github.com/<your-name>/SwiftAltTab.git
-cd SwiftAltTab
+# 日常开发迭代（-Onone，约 4 秒）
+bash build.sh dev
+bash Tools/run_dev.sh          # 退出当前会话冲突实例、对齐签名、跑完回归自检并启动 build/SwiftAltTab.app
 
-# 只需运行一次：创建自签名代码签名证书
-bash Tools/make_cert.sh
+# 正式构建与全机安装（-O 全模块优化）
+bash build.sh
+bash Tools/install.sh          # 对齐签名、回归自检、备份旧版到 build/backup.* 并原子替换 /Applications/SwiftAltTab.app
 
-bash build.sh          # 正式构建（-O 全模块优化，2 分钟以上）
-bash build.sh dev      # 开发构建（-Onone，约 4 秒），日常迭代用这个
+# 受限环境（无法访问登录钥匙串的终端/沙盒）分步发布
+bash build.sh stage-release    # 仅编译暂存到 build/release/SwiftAltTab.app
+bash Tools/install.sh --staged # 回到桌面登录会话，用原证书签名并原子安装
 ```
 
-产物：`build/SwiftAltTab.app`。`build.sh` 用 `find Sources -name '*.swift'` 自动收集源文件，
-新增文件不需要改脚本。
-
-> **为什么要先创建证书**：ad-hoc 签名（`codesign --sign -`）的「指定要求」是二进制的 cdhash，
-> 每次重新编译都会变，系统 TCC 就认不出这还是同一个 app，**刚授予的辅助功能权限会立刻失效**。
-> 换成固定的自签名证书后，重新构建不再需要反复授权。
->
-> 若脚本失败，可手工创建：钥匙串访问 → 证书助理 → 创建证书 → 名称 `SwiftAltTab Self Signed`
-> → 身份类型「自签名根证书」→ 证书类型「代码签名」。
->
-> ⚠️ **装到 `/Applications` 之后，证书的影响面从"你自己"扩大到"本机所有用户"**：
-> 证书一旦丢失、或 `build.sh` 回退到 ad-hoc 签名，指定要求就会从证书变成二进制哈希，
-> **所有用户会同时失去已授予的权限**。请务必用 `Tools/export_cert.sh` 备份 `.p12`。
-
-## 安装（供本机所有用户使用）
+**暂存区与发布副本隔离**：`build/` 是开发暂存区，`/Applications/SwiftAltTab.app` 是全机共享的正式版。两者使用同一签名身份（TCC 视作同一应用），排查问题时务必先确认当前运行的是哪一份二进制：
 
 ```bash
-bash build.sh              # 正式构建，产物在 build/
-bash Tools/install.sh      # 安装到 /Applications
+pgrep -fl "MacOS/SwiftAltTab"
 ```
 
-`build/` 是**构建暂存区**，安装是独立的一步。这样日常 `bash build.sh dev` 高频迭代
-不会把半成品推给正在使用的其他用户。
+终止进程时统一匹配 `"SwiftAltTab.app/Contents/MacOS/SwiftAltTab"`（若匹配 `"SwiftAltTab/build"` 会漏掉相对路径 `./build/...` 启动的实例，导致后续 `open` 只是激活旧进程而非启动新二进制）。
 
-安装脚本会先终止当前会话中运行的实例，用 `ditto` 复制（`cp -R` 对 bundle 的扩展属性
-与签名元数据处理不可靠），然后校验签名与「指定要求」。
+**开机自启限制**：菜单栏「开机自启」基于 `SMAppService`，系统绑定的是**具体路径**。仅从 `/Applications` 启动时允许开启（见 `LaunchAtLogin.swift`），防止把 `build/` 中随时被覆盖的开发版注册为登录项；若系统置为待批准状态，点击菜单项会直接跳转到系统设置「登录项」。
 
-**其他用户无需重新授权。** 「辅助功能」与「屏幕录制」记录在系统级 TCC 库
-（`/Library/Application Support/com.apple.TCC/TCC.db`），其 `access` 表主键
-`(service, client, client_type, indirect_object_identifier)` 不含用户维度；
-且存储的要求是 `identifier + certificate leaf`，只认身份不认路径。
-所以一次授权，全机通用，把 app 搬家也不会失效。
+---
 
-> 注意：其他用户会话中若已有旧实例在运行，会继续跑旧版本，直到该用户注销或手动退出。
+## 代码签名、TCC 权限与跨机迁移
 
-### 开机自启
+### 签名策略（功能级约束）
 
-菜单栏图标 → 勾选「开机自启」。**每个用户各自开启**，互不影响。
+TCC 按代码签名的「指定要求（designated requirement）」识别应用。`ad-hoc` 签名的指定要求是二进制 `cdhash`，**每次重编译都会改变**，导致已授予的权限立即失效；使用固定自签名证书后，指定要求变为 `identifier "com.junru.SwiftAltTab" and certificate leaf = H"<SHA1>"`，跨重编译与移动路径均持久有效。
 
-只有从 `/Applications` 运行时该项才可用 —— `SMAppService` 注册的是具体路径，
-在 `build/` 里开启会把随时被下次构建覆盖的开发版本注册成登录项。
-未安装时该项置灰并说明原因。
+`build.sh` 的签名优先级：
+1. **复用已安装版证书指纹**：若 `/Applications/SwiftAltTab.app` 已使用证书签名，`build.sh` 会在**编译前**调用 `Tools/sign_like_installed.sh --check` 按原证书 SHA-1 指纹核对钥匙串私钥；找不到时直接中止编译，绝不覆盖 `build/` 或静默退回 `ad-hoc`。编译后做新旧双向签名要求校验。
+2. **按名称查找自签名证书**：尚无已安装证书版时，查找 `$SWIFTALTTAB_IDENTITY`（默认 `SwiftAltTab Self Signed`）。首次在一台新机器从零构建前运行一次 `bash Tools/make_cert.sh`。
+3. **回退 `ad-hoc` 并告警**：仅在既无已安装证书版、钥匙串也无自签名证书时回退。
 
-若系统把该登录项置为待批准状态，菜单项会显示「待系统批准…」，点击可直接打开
-系统设置的「登录项」面板。
+### 权限模型
 
-## 使用
-
-```bash
-open build/SwiftAltTab.app            # 启动（无 Dock 图标，驻留菜单栏）
-
-# 调试
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --list       # 打印过滤后的窗口列表
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --diagnose   # 打印每个 AX 窗口的 role/subrole/level，
-                                                              # 用于核对过滤规则
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --dump-mru   # 打印**运行中实例**的 MRU 顺序
-                                                              # （排查顺序问题必须看活着的进程，
-                                                              #   新起一个进程只会得到全新 bootstrap 的结果）
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --identtest  # 校验 AXUIElement 的身份语义
-                                                              # （窗口模型把它当字典键，必须相等且哈希一致）
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --mrutest    # MRU 不变量回归测试（不调用 AX，改 WindowStore 后必跑）
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --reconcile  # 让**运行中实例**做一次全量对账
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --debug      # 启动后自动呼出面板
-
-# 导出面板渲染图，用于核对布局
-open build/SwiftAltTab.app --args --export-panel && open ~/Library/Logs/SwiftAltTab/panel.png
-
-# 截图能力实测（必须走 LaunchServices 启动，否则拿不到屏幕录制权限）
-open build/SwiftAltTab.app --args --captest && cat ~/Library/Logs/SwiftAltTab/captest.txt
-```
-
-> ⚠️ 本工具使用 `Option+Tab`。若同时运行 **AltTab.app** 会冲突，请先退出 AltTab。
-> 若系统里还装有 Karabiner-Elements、BetterAndBetter 等键盘工具，热键异常时请先排除它们的干扰。
-
-## 权限
-
-| 权限 | 必需性 | 用途 | 缺失时的表现 |
+| 权限 | 必需性 | 用途 | 生效与排查特性 |
 |---|---|---|---|
-| **辅助功能** | **必需** | 枚举真实窗口、读窗口标题、精确切换/恢复窗口、全局捕获 Option+Tab | 无法工作；菜单栏图标变橙色并弹出引导窗 |
-| 屏幕录制 | 可选 | 生成窗口预览缩略图 | 预览图以应用图标代替，其余功能正常 |
+| **辅助功能** | **硬性必需** | 枚举/操控 AX 窗口、读取标题、全局捕获 `Option+Tab`、识别 Dock 图标 | 授权后 **2 秒内热生效，无需重启**；缺失时菜单栏图标变橙色并弹出引导窗 |
+| **屏幕录制** | 可选 | 抓取窗口预览缩略图（缺失时退回应用图标占位） | 系统限制：**授权后必须重启进程才生效**；必须经 LaunchServices（`open`）启动才拿得到权限，终端直接运行二进制因责任进程归属终端而无权限 |
 
-首次启动会弹出权限引导窗，在系统设置里勾选后**无需重启**即可生效（窗口里的状态灯会实时变绿）。
-屏幕录制授权后需要重启 App 才会生效，这是系统限制。
+- **机器级共享**：辅助功能与屏幕录制存储在系统级 `/Library/Application Support/com.apple.TCC/TCC.db`，`access` 表主键不含用户维度且只认 `identifier + certificate leaf`。安装到 `/Applications` 后本机其他用户无需重复授权；反之，**一旦丢失原证书或回退 `ad-hoc`，本机所有用户会同时失去权限**。
+- **重置与核对**：
+  ```bash
+  codesign -dr - build/SwiftAltTab.app                 # 核对指定要求（应含 certificate leaf 而非 cdhash）
+  tccutil reset Accessibility com.junru.SwiftAltTab
+  tccutil reset ScreenCapture com.junru.SwiftAltTab
+  ```
 
-菜单栏图标 → 「权限设置…」可随时重新打开引导窗。
+### 迁移到新 Mac
 
-调试权限问题：
+证书私钥存于登录钥匙串，只拷项目目录带不走签名身份：
 
 ```bash
-tccutil reset Accessibility com.junru.SwiftAltTab
-tccutil reset ScreenCapture com.junru.SwiftAltTab
-codesign -d --requirements - build/SwiftAltTab.app   # 查看当前的「指定要求」
-# 运行日志（诊断间歇性问题的主要依据）
+# 1. 旧机导出单张项目证书与私钥（自动过滤钥匙串中其他项目的私钥；*.p12 已在 .gitignore 忽略）
+bash Tools/export_cert.sh
+
+# 2. 将项目目录与生成的 SwiftAltTabSigning.p12 拷至新机（Apple Silicon, macOS 13.0+）
+# 3. 新机导入证书并构建安装
+bash Tools/import_cert.sh
+bash build.sh && bash Tools/install.sh
+```
+
+若仅拷贝已签名的 `.app` 直接使用而不重新编译，经 AirDrop / 网盘传输后需先清除隔离属性：`xattr -dr com.apple.quarantine /Applications/SwiftAltTab.app`。
+
+---
+
+## 回归测试与诊断命令
+
+`Tools/run_dev.sh` 与 `Tools/install.sh` 会自动执行前两条纯逻辑回归测试；改动相关模块后必须跑通：
+
+```bash
+B=build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab
+
+# 纯逻辑回归测试（在 NSApplication 初始化前直接运行退出，无需图形会话与辅助功能权限）
+$B --mrutest     # MRU 对账、缺席容忍、墓碑恢复与无 wid 别名归并回归测试（改 WindowStore / WindowReducer / AppRecord 必跑）
+$B --docktest    # Dock 点击手势、连续点击意图、PendingActivation 状态机与窗口选择回归测试（改 DockClickMinimizer / EventTap 必跑）
+
+# 运行中实例诊断（通过 DistributedNotificationCenter 查询活进程 —— 排查 MRU 顺序严禁新起进程看 bootstrap）
+$B --dump-mru    # 转储当前运行实例的实时 MRU 顺序
+$B --reconcile   # 触发当前运行实例立即执行一次全量对账
+
+# AX 与窗口过滤实测（需辅助功能权限）
+$B --list        # 打印过滤后的窗口列表与空间/最小化/隐藏状态
+$B --diagnose    # 打印全部 AX 窗口的 role/subrole/level/按钮与「补发现」标记（改 WindowFilter 前必跑）
+$B --identtest   # 校验 AXUIElement 多次枚举的相等性、哈希与远程 token 去重一致性
+$B --debug       # 启动后自动呼出面板
+
+# 图形与截图诊断（必须先终止已有实例再走 open 启动，否则 open 只会激活旧实例而不传递 --args）
+pkill -f "SwiftAltTab.app/Contents/MacOS/SwiftAltTab" || true
+open build/SwiftAltTab.app --args --captest       # 对比 CGWindowListCreateImage 与 CGSHWCaptureWindowList 实测覆盖率
+open build/SwiftAltTab.app --args --export-panel  # 导出面板渲染图以核对 UI 布局
+```
+
+通过 `open` 启动时 `NSLog` 不会输出到当前终端，所有运行日志与诊断产物均按用户隔离写入 `~/Library/Logs/SwiftAltTab/`（含 `SwiftAltTab.log`、`captest.txt`、`panel.png`、`mru-<PID>.txt`）：
+
+```bash
 tail -f ~/Library/Logs/SwiftAltTab/SwiftAltTab.log
 ```
 
-日志会记录：输入层模式、窗口模型就绪情况、**AX 枚举读取失败**、窗口被移除、
-以及重复窗口被丢弃。遇到「窗口顺序不对」「缩略图重复」这类间歇性问题时，
-先看这个文件。注意 `NSLog` 在通过 LaunchServices 启动时是取不到的，所以才写文件。
+---
 
-## 迁移到新 Mac
+## 架构与模块划分
 
-前提：新机是 **Apple Silicon**（只编了 arm64）且 **macOS 13.0+**。
-
-```bash
-# ① 旧机：导出签名证书（只导出本项目这一张，不会带走钥匙串里其他项目的私钥）
-bash Tools/export_cert.sh
-
-# ② 把整个项目文件夹（含刚生成的 SwiftAltTabSigning.p12）拷到新机
-
-# ③ 新机：导入证书
-bash Tools/import_cert.sh
-
-# ④ 新机：重新构建 + 启动，然后按引导授权
-bash build.sh && open build/SwiftAltTab.app
-```
-
-**为什么不能只拷文件夹**：证书私钥在登录钥匙串里，不在项目文件夹里。
-新机上没有它，`build.sh` 会回退 ad-hoc 签名，代码签名的「指定要求」从
-`certificate leaf` 变成二进制的 cdhash，于是**每次重新构建都要重新授权**。
-带上同一张证书，指定要求不变，授权一次就一直有效。
-
-若只是想用、完全不打算再构建，也可以只拷文件夹直接双击 `build/SwiftAltTab.app`——
-签名已嵌在 app 里，授权同样有效。但注意：本应用是自签名未公证的，
-**经 AirDrop / 网盘 / U 盘传输后会被打上隔离属性**，双击会报「无法验证开发者」，
-需要先解除：
-
-```bash
-xattr -dr com.apple.quarantine build/SwiftAltTab.app
-```
-
-换了 macOS 大版本后，建议先跑两条自检（本工具依赖两个私有 API）：
-
-```bash
-build/SwiftAltTab.app/Contents/MacOS/SwiftAltTab --identtest       # AX 身份语义
-open build/SwiftAltTab.app --args --captest && cat ~/Library/Logs/SwiftAltTab/captest.txt   # 截图能力
-```
-
-前者报 ❌ 说明窗口模型的地基变了；后者若「CGSHWCapture 抓到内容: 0」
-说明最小化窗口的预览失效（会自动退回应用图标占位，不会崩）。
-
-MRU 顺序存在 UserDefaults 里，不随文件夹迁移，新机上用几次会重新积累。
-
-## 退出
-
-点击菜单栏图标 → 「退出 SwiftAltTab」。
-
-## 目录结构
+整体采用单向数据流，展示层、编排层与纯状态归约严格分离：
 
 ```
-Sources/
-  main.swift                入口（含 --list / --diagnose 调试模式）
-  AppDelegate.swift         应用生命周期、菜单栏、权限引导
-  Permissions.swift         辅助功能 / 屏幕录制权限查询与轮询
-  OnboardingWindow.swift    权限引导窗口
-
-  AXPrivate.swift           _AXUIElementGetWindow 私有 API + AXUIElement 便捷扩展
-  AXWorker.swift            AX 专用线程（AXObserver 宿主）+ 并发枚举与超时控制
-  AXWindow.swift            窗口实体、显示状态、过滤规则
-  AppRecord.swift           单个应用的 AX 上下文 + AXObserver 订阅
-  WindowStore.swift         MRU 唯一真相源、对账、精确激活
-  MRUStore.swift            MRU 顺序的跨启动持久化
-  SpaceProbe.swift          当前空间判定 + z-order；以及「跨 Space 还活着的窗口」查询
-
-  HotkeyEngine.swift        输入层抽象、热键绑定、导航键映射
-  EventTapHotkeyEngine.swift CGEventTap 主路径
-  HotkeyManager.swift       Carbon 降级路径
-  ModifierWatchdog.swift    免权限的「松开 Option」轮询兜底
-  InputCoordinator.swift    主路径/降级路径的选择与热升级
-
-  SwitcherUI.swift          面板、卡片、扁平网格
-  SwitcherController.swift  状态机与面板构建
-  WindowThumbnail.swift     缩略图缓存（线程安全 + TTL + LRU + 预热）
-  CGSPrivate.swift          CGSHWCaptureWindowList 私有 API（抓最小化窗口）
-  Diagnostics.swift         命令行诊断
-  Log.swift                 文件日志与产物目录（~/Library/Logs/SwiftAltTab/）
-  LaunchAtLogin.swift       开机自启（SMAppService）+ 安装位置判定
-Tools/
-  install.sh                安装到 /Applications（供所有用户）
-  make_cert.sh              一次性创建自签名代码签名证书
-  export_cert.sh            导出签名证书（迁移新机用）
-  import_cert.sh            在新机导入签名证书
-  make_icon.swift           图标绘制器
-  make_icon.sh              一键生成 Resources/AppIcon.icns
-build.sh                    一键构建（编译 + strip + 稳定签名）
-Resources/
-  Info.plist
-  AppIcon.icns              应用图标（重新生成：bash Tools/make_icon.sh）
+CGEventTap / Carbon ─→ HotkeyEvent ─→ SwitcherController（面板状态机与输入分发）
+                                            │ 开始 / 结束展示周期
+                                            ↓
+                                      SwitcherSession（冻结不可变 Card 快照 / 下标回传确认）
+                                            ↓
+                                      WindowStore（主线程观测编排 + FocusCoordinator 激活代次控制）
+                                            │ 纯函数式状态变换
+                                            ↓
+                                      WindowReducer（MRU 序列 / 缺席计数 / 墓碑恢复 / 对账代次）
+                                            ↑ 增量事件与并发快照
+                               AppRecord（单应用 AX 上下文 + AXObserver + 别名归并）
+                                            ↑ 后台同步 IPC
+                                      AXWorker（AXObserver 专用 RunLoop 线程 + 并发枚举超时队列）
 ```
 
-## 设计要点
+- **输入与会话隔离**（`HotkeyEngine.swift`, `InputCoordinator.swift`, `EventTapHotkeyEngine.swift`, `HotkeyManager.swift`, `ModifierWatchdog.swift`, `DockClickMinimizer.swift`, `ActiveConsoleSession.swift`）：`InputCoordinator` 负责主路径（`EventTapHotkeyEngine`）与降级路径（`CarbonHotkeyEngine`）切换及热升级，向上统一输出 `HotkeyEvent`。`DockClickMinimizer` 用只读全局鼠标监听实现 Dock 再次点击及动画期连续点击最小化。`ActiveConsoleSession` 确保快速用户切换下只有当前活跃控制台会话响应输入。
+- **窗口模型与焦点编排**（`WindowStore.swift`, `WindowReducer.swift`, `FocusCoordinator.swift`, `AppRecord.swift`, `AXWindow.swift`, `AXPrivate.swift`, `AXWorker.swift`, `SpaceProbe.swift`, `MRUStore.swift`）：`SpaceProbe` 在后台队列合并采集 `.optionOnScreenOnly`（可见性与 z-order）及 `.optionAll` + `CGSCopySpacesForWindows`（跨空间存活三态），同时提供 `onScreenBlocking()` 供 Dock 点击后台直读当前屏幕而不阻塞在对账队列之后。`AppRecord` 负责单应用枚举、远程 token 补发现与 `CGWindowID`/结构签名别名归并。`FocusCoordinator` 串行化激活意图并屏蔽旧意图的晚到回声通知。
+- **面板 UI 与缩略图**（`SwitcherSession.swift`, `SwitcherController.swift`, `SwitcherUI.swift`, `WindowThumbnail.swift`, `CGSPrivate.swift`）：`SwitcherSession` 在呼出瞬间冻结 `[Card]` 展示数据，UI 层不持有可变 `AXWindow`；`WindowThumbnail` 提供线程安全的 TTL + LRU 缩略图缓存与后台预热。
+- **生命周期与辅助脚本**（`main.swift`, `AppDelegate.swift`, `Permissions.swift`, `OnboardingWindow.swift`, `LaunchAtLogin.swift`, `Diagnostics.swift`, `Log.swift`；以及 `build.sh` 与 `Tools/` 下的 `install.sh`、`run_dev.sh`、`sign_like_installed.sh`、`make_cert.sh`、`export_cert.sh`、`import_cert.sh`、`make_icon.sh`、`make_icon.swift`）：修改 `Tools/make_icon.swift` 后执行 `bash Tools/make_icon.sh` 可重新生成 `Resources/AppIcon.icns`。
 
-**为什么用 AX 而不是 CGWindowList 枚举窗口**：`CGWindowListCopyWindowInfo` 只能按窗口层级和尺寸过滤，
-实测会混入 Lightroom Classic 的 1920×70 工具条、QSpace Pro 的 100×128 小面板等一堆非真实窗口；
-而且 `kCGWindowName` 需要屏幕录制权限，实测经常为空。AX 的 `subrole == AXStandardWindow`
-才是区分「文档窗口」和「工具面板」的正确依据，AX 标题也只需辅助功能权限。
+---
 
-**为什么需要私有 API**：用到四个，都通过 `@_silgen_name` 直接绑定符号。
+## 核心工程不变量
 
-`_AXUIElementGetWindow` —— AX 世界（可精确操控窗口）和 CGWindow 世界（可截图、可判断所在空间）
-需要一座桥，它是唯一的途径。本机实测覆盖率 100%。
+修改代码时必须遵守以下不变量（均由真实故障沉淀，改动后用 `--mrutest` / `--docktest` 验证）：
 
-`CGSHWCaptureWindowList` —— 抓取**最小化 / 其他空间**窗口的预览图。
-本机实测（20 个窗口）：`CGWindowListCreateImage` 只抓到 8 个（全是当前可见的），
-对最小化窗口一律返回 nil；而它抓到全部 20 个。换 ScreenCaptureKit 也解决不了这个问题，
-SCK 同样抓不到最小化窗口。附带好处是它返回名义分辨率而非 Retina 分辨率，内存约省 4 倍。
+1. **AX 调用严禁上主线程，且必须设 0.25s 超时**：无响应应用会阻塞同步 AX Mach IPC 超过 2 分钟。所有 `AXUIElement`（含应用元素与远程 token 构造出的窗口元素，后者不继承应用超时）创建后立即 `setMessagingTimeout(0.25)`，只在 `AXWorker` 后台线程/并发队列调用，整轮枚举再由 `DispatchGroup` 硬超时（正常 0.35s）兜底。
+2. **可拦截的 `CGEventTap` 只订阅键盘事件，绝不碰鼠标事件**：`EventTapHotkeyEngine.keyboardMask` 严格限定为 `keyDown`、`keyUp`、`flagsChanged`，且在面板未显示、无修饰键持有时对普通按键直接快速放行；Dock 鼠标点击仅通过 `NSEvent.addGlobalMonitorForEvents` 只读副本观察，确保任何情况下都不会卡住或吞掉系统鼠标点击。
+3. **严格区分 `axWindows()` 的 `nil`（读取失败）与 `[]`（成功但当前空间无窗）**：`applySnapshots` 收到 `nil` 时一个窗口都不能删；收到 `[]` 时仍不能直接判死——窗口在其他 Space（含全屏 Space）时 `kAXWindows` 也会返回 `[]`，必须结合同轮 `SpaceProbe.refresh()` 的存活结果：CG 确认仍在任一 Space 或 CGS 查询未知（`.unknown`）时均保留，仅在 AX 与 CG 同时确认缺席时才计入缺席轮数。
+4. **缺席容忍与墓碑原位恢复**：Electron / JVM 应用高负载下会瞬时返回空列表或重建 AX 元素。`WindowReducer` 连续 3 轮确认缺席才调用 `evict` 移除并立墓碑（优先按 `pid#wid`，无 `wid` 时退回标题+角色+按钮能力+取整 frame 签名，TTL 600 秒）；窗口重新出现时 `insertIfNeeded` 消费墓碑恢复原 MRU 位次，只有真正的新窗口才追加到末尾。
+5. **无 `CGWindowID` 的 AX 别名只允许在全量枚举中双向唯一归并**：`AppRecord.merge(_:isFullEnumeration:)` 优先按 `CGWindowID` 归并孪生 AX 元素（如微信）；两侧都无 `wid` 时，仅在 `isFullEnumeration == true`、旧窗口本轮缺席、且新旧候选结构签名+frame 呈**双向唯一**（1 对 1）匹配时才合并，单条增量 AX 通知（`isFullEnumeration == false`）绝不合并无 `wid` 窗口，防止两个新建同名 `Untitled` 窗口被压扁成一个。
+6. **`WindowStore` 状态主线程限定**：所有 `AXObserver` 回调、后台枚举结果与 `NSWorkspace` 通知（注意必须订 `NSWorkspace.shared.notificationCenter` 而非 `NotificationCenter.default`）一律切回主线程后再读写 `WindowStore`。
+7. **`kAXFocusedWindow` 必须带回退**：iTerm2、Telegram、DataGrip、Lightroom、Activity Monitor 等常读不到 `kAXFocusedWindow`，依赖焦点窗口的逻辑必须有 `kAXMainWindow` 或当前屏幕 `zOrder` / MRU 回退。
+8. **窗口过滤规则基于实测特征**：`role == AXWindow` 且（`subrole == AXStandardWindow` **或** `hasMinimizeButton == true`）。大量应用的普通文档窗口 `subrole` 报 `AXDialog`（如 Typora、Lightroom、Telegram），而真正的模态对话框没有最小化按钮，第二条判定不可省略；同时需结合 `SpaceProbe` 确认窗口位于普通层 `level == 0`。
+9. **面板展示快照不可变与 `freezeOrdering`**：`SwitcherSession.begin()` 冻结不可变 `[Card]` 与同下标目标数组，控制器只回传选中下标，面板打开期间的对账不会篡改已渲染卡片。`freezeOrdering` 期间禁止 `touch` 把窗口提到队首，但 `insertIfNeeded` 仍正常消费墓碑将失而复得的窗口恢复到后台模型的原位次。
+10. **激活目标冻结与 `AXObserver` 纯值 `refcon`**：`FocusCoordinator` 在主线程把目标 `AXUIElement` 冻结进值类型 `Target`，后台激活闭包绝不再去读可能被别名合并改写的 `AXWindow.axElement`；最新意图执行后 2 秒内屏蔽旧进程回声通知，若过期操作已改动屏幕层级则至多触发一次修复。`AXObserver` 的 `refcon` 只传 `pid` 整数，绝不传对象指针以防悬垂崩溃。
+11. **Shell 脚本中文标点变量展开必须加花括号**：macOS 自带 `bash 3.2` 会把紧挨变量名的多字节中文标点首字节当成变量名（导致 `unbound variable`），一律写 `${DEST}…` 而非 `$DEST…`。
 
-后两个用来绕开 AX 的一个盲区：**`kAXWindows` 只返回当前 Space 上的窗口和最小化窗口**，
-其他 Space（含全屏 Space）上的窗口被静默省略，返回的还是「成功、空列表」——
-无法与「这个应用真的没有窗口」区分。
+---
 
-`_AXUIElementCreateWithRemoteToken` —— 用 pid + 元素 ID 直接构造 AX 元素，
-从 0 暴力试探把 `kAXWindows` 不肯列的窗口找出来（AltTab 同款做法）。
-实测 macOS 15.6 上原生 / Electron / JVM 应用都可用，2000 个 ID 约 0.03–0.09 秒。
+## 四个私有 API 与系统升级自检
 
-`CGSCopySpacesForWindows` —— 查询窗口归属的 Space 列表。空数组 = 已 orderOut 的隐形窗口
-（微信的隐藏窗、关掉的对话框），没有它，暴力枚举会把这些翻出来当成真窗口。
+均通过 `@_silgen_name` 直接绑定符号（若未来系统移除符号会在链接/启动期直接暴露，不会运行期野指针崩溃）；前两个有公开 API 回退，后两个失效时仅退化为「未访问过的其他 Space 窗口暂不预发现」：
 
-前两个有公开 API 的回退路径；后两个失效时「其他 Space 的窗口」会退化成只有访问过该 Space
-才出现，都不会崩溃。升级 macOS 后用 `--identtest`、`--captest`、`--diagnose`（看输出里的
-「补发现」是否仍能找到其他 Space 的窗口）复测这些假设。
+- `_AXUIElementGetWindow`（`AXPrivate.swift`）：`AXUIElement` → `CGWindowID`，桥接可操控的 AX 世界与可截图/判空间的 CGWindow 世界。
+- `CGSHWCaptureWindowList`（`CGSPrivate.swift`）：跨空间及最小化窗口缩略图抓取（`CGWindowListCreateImage` 与 `ScreenCaptureKit` 均无法抓取最小化窗口，且该接口返回名义分辨率，内存开销约为 Retina 图的 1/4）。
+- `_AXUIElementCreateWithRemoteToken`（`AXPrivate.swift`）：按 `pid + 'coco' + 递增元素 ID(0..<8192)` 直接探测构造 AX 元素，绕过 `kAXWindows` 静默省略其他 Space 窗口的限制（连续 3 次超时即中止以防卡死应用拖慢枚举）。
+- `CGSCopySpacesForWindows`（`CGSPrivate.swift`）：查询窗口所属 Space 列表；空数组代表已 `orderOut` 的残留隐藏窗（如微信后台隐藏窗、已关闭对话框），用于剔除暴力枚举翻出的幽灵窗口。
 
-**AX 调用必须设超时**：实测对无响应的应用发 AX 查询会阻塞调用线程超过 2 分钟。
-所以每个应用元素创建时立刻 `AXUIElementSetMessagingTimeout(0.25)`，
-枚举在专用线程并发进行，整轮还有 0.35 秒的硬超时兜底。
-
-## 自定义图标
-
-修改 `Tools/make_icon.swift` 中的绘制代码后运行 `bash Tools/make_icon.sh`，
-再执行 `bash build.sh` 打包。
-
-## 致谢
-
-窗口枚举与跨 Space 补发现的思路参考了 [AltTab](https://github.com/lwouis/alt-tab-macos)。
+升级 macOS 大版本后，依次运行 `--identtest`、`--captest`、`--diagnose`（检查「补发现」计数）复测上述假设。关于 macOS 窗口切换底层机制的完整调研报告见 [docs/macOS_AltTab_Mechanisms.md](docs/macOS_AltTab_Mechanisms.md)。
 
 ## 许可
 

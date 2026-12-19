@@ -17,6 +17,9 @@ final class EventTapHotkeyEngine: HotkeyEngine {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var healthTimer: Timer?
+    private let dockClick = DockClickMinimizer()
+    static let keyboardMask = [CGEventType.keyDown, .keyUp, .flagsChanged]
+        .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
     /// 本次会话正在「持有」的修饰键（通常是 Option）
     private var activeHold: CGEventFlags = []
     /// 防止用户切换后每个事件都重复触发取消
@@ -33,16 +36,11 @@ final class EventTapHotkeyEngine: HotkeyEngine {
         // 没有辅助功能权限时 tapCreate 会静默失败，先判断可以少走一趟
         guard Permissions.accessibilityGranted else { return false }
 
-        let mask: CGEventMask =
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.keyUp.rawValue) |
-            (1 << CGEventType.flagsChanged.rawValue)
-
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,        // 会话级：看得到所有 app 的键盘事件
             place: .headInsertEventTap,     // 插到最前
             options: .defaultTap,           // 非 listenOnly —— 可以吞掉 Option+Tab
-            eventsOfInterest: mask,
+            eventsOfInterest: Self.keyboardMask,
             callback: eventTapCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
@@ -54,11 +52,13 @@ final class EventTapHotkeyEngine: HotkeyEngine {
 
         tap = port
         source = runLoopSource
+        dockClick.start()
         startHealthTimer()
         return true
     }
 
     func stop() {
+        dockClick.stop()
         healthTimer?.invalidate(); healthTimer = nil
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap {
@@ -99,14 +99,21 @@ final class EventTapHotkeyEngine: HotkeyEngine {
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         // 被超时 / 用户输入打断而禁用 —— 这两个 type 不在 mask 里也会送达
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            dockClick.cancel()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             NSLog("SwiftAltTab: event tap 被禁用 (type=\(type.rawValue))，已重新启用")
             return nil
         }
 
+        if type == .keyDown || type == .flagsChanged { dockClick.cancel() }
         let flags = event.flags
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let visible = isPanelVisible()
+        // 普通输入直接放行，不在每次按键时同步查询控制台。
+        if !visible && activeHold.isEmpty &&
+            (type != .keyDown || !bindings.values.contains(where: { $0.matches(keyCode: keyCode, flags: flags) })) {
+            return Unmanaged.passUnretained(event)
+        }
 
         // CGEventTap 是 session 级别的；快速用户切换时，其他用户的实例
         // 也可能收到同一份键盘事件。非当前 console 用户只旁路事件，绝不

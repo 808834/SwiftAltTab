@@ -4,7 +4,7 @@ import Foundation
 /// WindowServer 的物理窗口快照。
 ///
 /// `CGWindowList*` / `CGS*` 都可能同步等待 WindowServer，绝不能把它们放在主线程或 event tap
-/// 回调里。外部只有两个入口：`cached()` 立即返回上一次完整结果，`refresh()` 在专用串行队列更新它。
+/// 回调里。`cached()` 立即返回上一次完整结果，`refresh()` 在专用串行队列更新它。
 /// 多个调用者合并为一次读取，避免一次切换同时发起 N 轮全窗口扫描。
 enum SpaceProbe {
 
@@ -63,13 +63,20 @@ enum SpaceProbe {
         }
     }
 
+    /// Dock 点击时，应用激活触发的全量对账可能仍在枚举其他 Space。
+    /// 只读当前屏幕，直接在调用方的后台线程执行，不排在对账后面，也不改共享快照。
+    static func onScreenBlocking() -> Result {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        return probeBlocking()
+    }
+
     // CLI 进程没有交互主线程；诊断模式仍复用同一份解析实现。
     static func probeForDiagnostics() -> Result { probeBlocking() }
     static func liveWindowIDsForDiagnostics() -> [pid_t: Set<CGWindowID>] {
         liveWindowIDsBlocking().liveWindowIDs
     }
 
-    // MARK: - WindowServer reads (queue only)
+    // MARK: - WindowServer reads (background only)
 
     private static func probeBlocking() -> Result {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]

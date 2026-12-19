@@ -45,9 +45,10 @@ struct WindowReducer {
     }
 
     @discardableResult
-    mutating func insertIfNeeded(_ window: AXWindow, freezeOrdering: Bool, now: Date = Date()) -> Insertion {
+    mutating func insertIfNeeded(_ window: AXWindow, now: Date = Date()) -> Insertion {
         guard !mru.contains(where: { $0 === window }) else { return .alreadyPresent }
-        if !freezeOrdering, let index = consumeTombstone(for: window, now: now) {
+        // 面板用不可变快照。恢复一条缺失记录不会移动面板上的卡片，也不改变其他窗口的相对顺序。
+        if let index = consumeTombstone(for: window, now: now) {
             let clamped = min(index, mru.count)
             mru.insert(window, at: clamped)
             return .restored(index: clamped)
@@ -59,7 +60,7 @@ struct WindowReducer {
     /// 将窗口提到 MRU 队首。面板冻结期间仍允许首次插入，但不重排。
     @discardableResult
     mutating func touch(_ window: AXWindow, freezeOrdering: Bool, now: Date = Date()) -> Insertion {
-        let insertion = insertIfNeeded(window, freezeOrdering: freezeOrdering, now: now)
+        let insertion = insertIfNeeded(window, now: now)
         guard !freezeOrdering else { return insertion }
         guard let index = mru.firstIndex(where: { $0 === window }), index != 0 else { return insertion }
         mru.remove(at: index)

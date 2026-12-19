@@ -7,6 +7,64 @@ import ApplicationServices
 /// role / subrole / level，用真实数据校验 `WindowFilter` 的常量选得对不对。
 enum Diagnostics {
 
+    static func dockTest() {
+        typealias Dock = DockClickMinimizer
+        var failures = 0
+        func expect(_ condition: Bool, _ name: String) {
+            print("\(condition ? "✓" : "❌") \(name)")
+            if !condition { failures += 1 }
+        }
+        let keyboard = NSEvent.EventTypeMask(rawValue: EventTapHotkeyEngine.keyboardMask)
+        expect(keyboard == [.keyDown, .keyUp, .flagsChanged], "可拦截事件的监听器只接收键盘事件")
+        expect(Dock.mouseMask.intersection(keyboard).isEmpty && Dock.mouseMask.contains(.leftMouseDown),
+               "Dock 观察器与键盘事件隔离")
+        let up = DispatchTime.now()
+        expect(Dock.dispatchTime(releasedAt: up, readyAt: up) == up + .milliseconds(16),
+               "窗口已确认时，抬手后只等待一帧")
+        let late = up + .milliseconds(60)
+        expect(Dock.dispatchTime(releasedAt: up, readyAt: late) == late, "窗口稍晚确认时立即派发")
+        expect(Dock.dispatchTime(releasedAt: up, readyAt: up + .milliseconds(350)) == nil,
+               "不补发已经过期的最小化请求")
+        let press = Dock.Press(point: .zero, timestamp: 100)
+        expect(press.accepts(CGPoint(x: 2, y: 2), time: 90_000_100, flags: []), "短按允许轻微移动")
+        expect(!press.accepts(.zero, time: 500_000_100, flags: []), "忽略长按")
+        expect(!press.accepts(CGPoint(x: 7, y: 0), time: 1000, flags: []), "忽略拖动")
+        for flag: CGEventFlags in [.maskCommand, .maskAlternate, .maskShift, .maskControl] {
+            expect(!press.accepts(.zero, time: 1000, flags: flag), "忽略修饰键 \(flag.rawValue)")
+        }
+        let app = URL(fileURLWithPath: "/Applications/Test.app")
+        let other = URL(fileURLWithPath: "/Other/Test.app")
+        expect(!Dock.isRepeat(previous: nil, icon: app, interval: 0), "首次恢复不产生延后最小化")
+        expect(Dock.isRepeat(previous: app, icon: app, interval: 90_000_000), "动画中再点同一图标保留请求")
+        expect(!Dock.isRepeat(previous: other, icon: app, interval: 90_000_000), "不同图标不合并")
+        expect(!Dock.isRepeat(previous: app, icon: app, interval: 1_500_000_000), "过期点击不合并")
+        var pending = Dock.PendingActivation(previousPID: 10)
+        expect(pending.update(frontPID: 10, matches: false) == .wait, "第二次点击时原应用仍在前台")
+        expect(pending.update(frontPID: 20, matches: true) == .attempt, "目标刚到前台就尝试最小化")
+        expect(pending.update(frontPID: 20, matches: true) == .attempt, "恢复中可对同一进程重试")
+        expect(pending.update(frontPID: 10, matches: false) == .cancel, "切回原应用时立即取消")
+        var interrupted = Dock.PendingActivation(previousPID: 10)
+        expect(interrupted.update(frontPID: 30, matches: false) == .cancel, "等待期间切到第三个应用取消")
+        expect(Dock.dispatchTime(releasedAt: up, readyAt: up + .milliseconds(700), repeated: true) != nil,
+               "动画超过原来的 350 ms 时仍响应第二次点击")
+        expect(Dock.dispatchTime(releasedAt: up, readyAt: up + .milliseconds(1200), repeated: true) == nil,
+               "动画等待有上限")
+        func matches(_ url: URL?, _ subrole: String = kAXApplicationDockItemSubrole) -> Bool {
+            Dock.matchesIcon(subrole: subrole, icon: url, app: app)
+        }
+        expect(matches(app), "前台应用图标")
+        expect(!matches(URL(fileURLWithPath: "/Other/Test.app")), "同名不同路径的应用仅激活")
+        expect(!matches(nil) && !matches(app, "AXMinimizedWindowDockItem"), "忽略未知图标和窗口缩略图")
+        let screen = SpaceProbe.Result(onScreenIDs: [1, 2, 3], levels: [1: 0, 2: 0, 3: 8],
+                                       zOrder: [1: 3, 2: 2, 3: 1])
+        expect(Dock.select([1, 2], focused: 1, screen: screen) == 1, "优先聚焦窗口")
+        expect(Dock.select([1, 2, 3], focused: nil, screen: screen) == 2, "缺少焦点时按层级选普通窗口")
+        expect(Dock.select([1, 2], focused: 3, screen: screen) == nil, "焦点在弹窗时不动主窗口")
+        expect(Dock.select([4], focused: nil, screen: screen) == nil, "忽略其他桌面的窗口")
+        expect(Dock.select([], focused: 1, screen: screen) == nil, "没有展开窗口时允许恢复")
+        if failures > 0 { exit(1) }
+    }
+
     // MARK: - --diagnose
 
     static func diagnose() {
@@ -255,7 +313,7 @@ enum Diagnostics {
         let store = WindowStore.shared
         let record = AppRecord(runningApp: .current)
 
-        func snapshot(_ n: Int, _ title: String) -> AXWindowSnapshot {
+        func snapshot(_ n: Int, _ title: String, hasWindowID: Bool = true) -> AXWindowSnapshot {
             AXWindowSnapshot(element: AXUIElementCreateApplication(pid_t(99_900 + n)),
                              title: title,
                              role: kAXWindowRole,
@@ -263,7 +321,7 @@ enum Diagnostics {
                              minimized: false,
                              fullscreen: false,
                              frame: CGRect(x: 0, y: 0, width: 800, height: 600),
-                             windowID: CGWindowID(990_000 + n),
+                             windowID: hasWindowID ? CGWindowID(990_000 + n) : nil,
                              hasMinimizeButton: true,
                              hasCloseButton: true)
         }
@@ -322,6 +380,55 @@ enum Diagnostics {
         store.applySnapshots([twin, b, c, d], to: record, liveWindowIDs: gone)
         expect(titles() == ["A′", "B", "C", "D"], "同 wid 的孪生元素合并进 A（标题随之更新）而非新增，实际 \(titles())")
         expect(store.mru.filter { $0.cgWindowID == a.windowID }.count == 1, "同 wid 只有一条记录")
+
+        // A 切到 B 后暂时从模型消失，在下一次面板可见期间被重新发现。
+        record.window(for: b.element).map { store.touch($0) }
+        for _ in 0..<3 { store.applySnapshots([b, c, d], to: record) }
+        expect(titles() == ["B", "C", "D"], "A 缺席期间 MRU 只保留其他窗口")
+        store.beginSwitcherPresentation()
+        store.applySnapshots([twin, b, c, d], to: record)
+        record.window(for: d.element).map { store.touch($0) }
+        store.endSwitcherPresentation()
+        expect(titles() == ["B", "A′", "C", "D"], "面板打开期间重新发现的 A 恢复到第二位，实际 \(titles())")
+
+        // 两个同标题、同尺寸位置的 AX 窗口暂时取不到 CGWindowID。
+        let first = snapshot(10, "Untitled", hasWindowID: false)
+        let second = snapshot(11, "Untitled", hasWindowID: false)
+        let numbered = [b, twin, c, d]
+        let expectedCount = numbered.count + 2
+        store.applySnapshots(numbered + [first, second], to: record)
+        expect(store.mru.count == expectedCount, "同一轮首次发现两个无 wid 窗口时两者都保留，实际 \(store.mru.count - numbered.count)")
+
+        let known = snapshot(12, "另一个标题", hasWindowID: false)
+        let newcomer = snapshot(13, "另一个标题", hasWindowID: false)
+        store.applySnapshots(numbered + [first, second, known], to: record)
+        let withBoth = numbered + [first, second, newcomer, known]
+        store.applySnapshots(withBoth, to: record)
+        expect(record.window(for: newcomer.element) != nil
+               && record.window(for: newcomer.element) !== record.window(for: known.element),
+               "新窗口排在同轮仍可见的旧窗口前面时也不合并")
+
+        let oldElement = snapshot(14, "AX 元素重建", hasWindowID: false)
+        let replacement = snapshot(15, "AX 元素重建", hasWindowID: false)
+        store.applySnapshots(withBoth + [oldElement], to: record)
+        let oldWindow = record.window(for: oldElement.element)
+        store.applySnapshots(withBoth + [replacement], to: record)
+        expect(oldWindow != nil && record.window(for: replacement.element) === oldWindow,
+               "只有一个旧窗口缺席且只有一个匹配快照时仍可恢复 AX 别名")
+
+        let ambiguous = snapshot(16, "AX 元素重建", hasWindowID: false)
+        let otherAmbiguous = snapshot(17, "AX 元素重建", hasWindowID: false)
+        store.applySnapshots(withBoth + [ambiguous, otherAmbiguous], to: record)
+        expect(record.window(for: ambiguous.element) != nil && record.window(for: otherAmbiguous.element) != nil
+               && record.window(for: ambiguous.element) !== oldWindow
+               && record.window(for: otherAmbiguous.element) !== oldWindow
+               && record.window(for: ambiguous.element) !== record.window(for: otherAmbiguous.element),
+               "两个新元素都像同一个旧窗口时，分别保留等待下一轮对账")
+
+        let incrementalRecord = AppRecord(runningApp: .current)
+        _ = incrementalRecord.merge([first], isFullEnumeration: true)
+        _ = incrementalRecord.merge([second], isFullEnumeration: false)
+        expect(incrementalRecord.allWindows().count == 2, "单个 AX 事件没有全量观测，不合并两个无 wid 的窗口")
 
         print("")
         print(failed == 0 ? "✅ MRU 不变量全部通过" : "❌ \(failed) 项断言失败")

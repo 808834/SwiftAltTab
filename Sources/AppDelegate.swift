@@ -93,6 +93,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launch.tag = Self.launchItemTag
         menu.addItem(launch)
 
+        let dock = NSMenuItem(title: "再次点击 Dock 图标最小化", action: #selector(toggleDockMinimize), keyEquivalent: "")
+        dock.target = self
+        dock.state = DockClickMinimizer.isEnabled ? .on : .off
+        menu.addItem(dock)
+
         let perm = NSMenuItem(title: "权限设置…", action: #selector(showOnboarding), keyEquivalent: "")
         perm.target = self
         menu.addItem(perm)
@@ -123,6 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showSwitcher() { controller.showFromMenu() }
+
+    @objc private func toggleDockMinimize(_ sender: NSMenuItem) {
+        DockClickMinimizer.isEnabled.toggle()
+        sender.state = DockClickMinimizer.isEnabled ? .on : .off
+    }
 
     @objc private func showOnboarding() { OnboardingWindowController.shared.show() }
 

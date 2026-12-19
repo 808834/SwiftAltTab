@@ -1,57 +1,121 @@
 #!/bin/bash
-# 把构建产物安装到 /Applications，供本机所有用户使用。
+# 把构建产物安全安装到 /Applications，供本机所有用户使用。
 #
-# 为什么安装是独立的一步（而不是让 build.sh 直接写 /Applications）：
-# 日常迭代是高频的 `bash build.sh dev`，若每次构建都覆盖全机共享的那一份，
-# 其他用户会看到你的半成品版本。`build/` 是构建暂存区，这里才是发布动作。
+# 特性：
+# - 若已安装版使用自签名证书，自动对齐并做双向签名要求校验，保留 TCC 授权
+# - 安装前自动跑 --docktest / --mrutest 回归自检
+# - 自动备份原 /Applications/SwiftAltTab.app 到 build/backup.XXXXXXXX/SwiftAltTab.zip
+# - 通过同卷暂存目录原子替换，中途失败自动回滚旧版
 #
-# 用法：bash Tools/install.sh
-# 前置：先跑 bash build.sh（正式构建）
+# 用法：
+#   bash Tools/install.sh              # 安装 build/SwiftAltTab.app（先跑 bash build.sh）
+#   bash Tools/install.sh --staged     # 安装 build/release/SwiftAltTab.app（先跑 bash build.sh stage-release）
+#   bash Tools/install.sh <app路径>    # 安装指定构建产物
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 NAME="SwiftAltTab"
-SRC="build/$NAME.app"
+EXE="Contents/MacOS/$NAME"
 DEST="/Applications/$NAME.app"
 
-[ -d "$SRC" ] || { echo "✗ 找不到 ${SRC}，请先运行：bash build.sh"; exit 1; }
-
-# 装之前先确认源产物签名是好的，避免把坏的东西推给所有用户
-echo "▸ 校验待安装产物…"
-codesign --verify "$SRC" || { echo "✗ 源产物签名校验失败，中止安装"; exit 1; }
-
-# 终止**本用户**正在运行的实例。
-# 注意两点：
-#   1. 匹配 bundle 内的可执行文件路径 —— 用 "SwiftAltTab/build" 之类的模式
-#      会漏掉以相对路径 ./build/... 启动的实例，残留旧实例会让 open 只是激活它。
-#   2. 必须限定 -u 当前用户 —— 快速用户切换下别的账户可能也在跑这个 app，
-#      那些进程既杀不掉（Operation not permitted）也不该由这里去动。
-ME="$(id -u)"
-if pgrep -u "$ME" -f "$NAME.app/Contents/MacOS/$NAME" >/dev/null 2>&1; then
-    echo "▸ 终止当前用户正在运行的实例…"
-    pkill -u "$ME" -f "$NAME.app/Contents/MacOS/$NAME" || true
-    sleep 1
+MODE="${1:-}"
+if [[ "$MODE" == "--staged" || "$MODE" == "--release" ]]; then
+    SRC="build/release/$NAME.app"
+elif [[ -n "$MODE" ]]; then
+    SRC="$MODE"
+elif [[ -d "build/$NAME.app" ]]; then
+    SRC="build/$NAME.app"
+elif [[ -d "build/release/$NAME.app" ]]; then
+    SRC="build/release/$NAME.app"
+else
+    SRC="build/$NAME.app"
 fi
+
+[[ -x "$SRC/$EXE" ]] || {
+    echo "✗ 找不到待安装产物 ${SRC}，请先运行：bash build.sh（或 bash build.sh stage-release）" >&2
+    exit 1
+}
+[[ ! -L "$DEST" ]] || {
+    echo "✗ 目标路径 ${DEST} 是符号链接，拒绝覆盖" >&2
+    exit 1
+}
+[[ -w /Applications ]] || {
+    echo "✗ 当前账号无权写入 /Applications，请使用管理员账号执行" >&2
+    exit 1
+}
+
+ME="$(/usr/bin/id -u)"
+if /usr/bin/pgrep -u "$ME" -f "$NAME.app/$EXE" >/dev/null 2>&1; then
+    echo "▸ 终止当前用户正在运行的实例…"
+    /usr/bin/pkill -TERM -u "$ME" -f "$NAME.app/$EXE" || true
+    for _ in {1..25}; do
+        /usr/bin/pgrep -u "$ME" -f "$NAME.app/$EXE" >/dev/null 2>&1 || break
+        /bin/sleep 0.2
+    done
+    if /usr/bin/pgrep -u "$ME" -f "$NAME.app/$EXE" >/dev/null 2>&1; then
+        echo "✗ 当前会话中的 SwiftAltTab 仍未退出，已停止安装并保留现有版本" >&2
+        exit 1
+    fi
+fi
+
+echo "▸ 校验待安装产物签名…"
+if [[ -d "$DEST" ]]; then
+    INSTALLED_REQ="$(/usr/bin/codesign -dr - "$DEST" 2>&1 || true)"
+    if [[ "$INSTALLED_REQ" == *'certificate leaf = H"'* ]]; then
+        /bin/bash Tools/sign_like_installed.sh "$SRC"
+    fi
+fi
+/usr/bin/codesign --verify --strict "$SRC" || { echo "✗ 源产物签名校验失败，中止安装" >&2; exit 1; }
+
+echo "▸ 运行回归自检 (--docktest / --mrutest)…"
+"$SRC/$EXE" --docktest >/dev/null
+"$SRC/$EXE" --mrutest >/dev/null
 
 # 其他用户的实例会继续跑旧版本，直到其注销 —— 明确告知，而不是静默
-ALL=$( { pgrep -f "$NAME.app/Contents/MacOS/$NAME" || true; } | wc -l | tr -d " ")
-MINE=$( { pgrep -u "$ME" -f "$NAME.app/Contents/MacOS/$NAME" || true; } | wc -l | tr -d " ")
-if [ "$ALL" -gt "$MINE" ]; then
-    echo "  注意：其他用户会话中仍有 $((ALL - MINE)) 个实例在运行，将继续使用旧版本直到其注销。"
+ALL="$( { /usr/bin/pgrep -f "$NAME.app/$EXE" || true; } | /usr/bin/wc -l | /usr/bin/tr -d ' ' )"
+MINE="$( { /usr/bin/pgrep -u "$ME" -f "$NAME.app/$EXE" || true; } | /usr/bin/wc -l | /usr/bin/tr -d ' ' )"
+if [[ "$ALL" -gt "$MINE" ]]; then
+    echo "  注意：其他用户会话中仍有 $((ALL - MINE)) 个实例在运行，将继续使用旧版本直到其退出或注销。"
 fi
 
-echo "▸ 安装到 ${DEST}…"
-# 必须用 ditto：cp -R 对 bundle 的扩展属性与签名元数据处理不可靠，可能导致签名失效
-rm -rf "$DEST"
-ditto "$SRC" "$DEST"
+if [[ -d "$DEST" ]]; then
+    mkdir -p build
+    BACKUP="$(/usr/bin/mktemp -d "$PWD/build/backup.XXXXXXXX")"
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$DEST" "$BACKUP/$NAME.zip"
+    /usr/bin/unzip -tq "$BACKUP/$NAME.zip" >/dev/null
+    echo "▸ 已备份旧版到 $BACKUP/$NAME.zip"
+fi
 
-echo "▸ 校验安装结果…"
-codesign --verify "$DEST" || { echo "✗ 安装后签名校验失败"; exit 1; }
+echo "▸ 暂存并原子替换 ${DEST}…"
+STAGE="$(/usr/bin/mktemp -d /Applications/.SwiftAltTab.XXXXXXXX)"
+rollback() {
+    if [[ -d "$STAGE/previous" ]]; then
+        if [[ -d "$DEST" ]]; then /bin/mv "$DEST" "$STAGE/failed" 2>/dev/null || true; fi
+        /bin/mv "$STAGE/previous" "$DEST"
+        echo "✗ 安装未完成，已自动恢复旧版" >&2
+    fi
+    /bin/rm -rf "$STAGE" 2>/dev/null || true
+}
+trap rollback EXIT
 
-REQ=$(codesign -d --requirements - "$DEST" 2>&1 | grep designated || true)
+/usr/bin/ditto "$SRC" "$STAGE/new.app"
+/usr/bin/codesign --verify --strict "$STAGE/new.app"
+/usr/bin/cmp "$SRC/$EXE" "$STAGE/new.app/$EXE"
+
+if [[ -d "$DEST" ]]; then
+    /bin/mv "$DEST" "$STAGE/previous"
+fi
+/bin/mv "$STAGE/new.app" "$DEST"
+/usr/bin/codesign --verify --strict "$DEST"
+/usr/bin/cmp "$SRC/$EXE" "$DEST/$EXE"
+
+trap - EXIT
+/bin/rm -rf "$STAGE"
+
+REQ="$(/usr/bin/codesign -d --requirements - "$DEST" 2>&1 | /usr/bin/grep designated || true)"
 echo "  指定要求：${REQ#*designated => }"
-if echo "$REQ" | grep -q "certificate leaf"; then
+if echo "$REQ" | /usr/bin/grep -q "certificate leaf"; then
     echo "  ✓ 基于证书 —— 重新构建后 TCC 授权不会失效"
 else
     echo ""
@@ -65,11 +129,4 @@ cat <<EOF
 ✅ 已安装：$DEST
 
    启动：open "$DEST"
-
-   其他用户：直接从 /Applications 启动即可，**无需重新授权** ——
-   「辅助功能」「屏幕录制」记录在系统级 TCC 库中，不区分用户，
-   且其指定要求只认身份不认路径。
-
-   注意：其他用户会话中若已有旧实例在运行，会继续跑旧版本，
-   直到该用户注销或手动退出为止。
 EOF

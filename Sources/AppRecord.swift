@@ -124,14 +124,12 @@ final class AppRecord {
 
     // MARK: - 窗口集合（主线程）
 
-    /// 用一轮枚举结果对账：新增缺失窗口、更新已有窗口，返回本轮实际存在的窗口。
+    /// 新增或更新窗口，返回本轮观察到的物理窗口。只有完整枚举能判断旧 AX 元素是否已被替换。
     @discardableResult
-    func merge(_ snapshots: [AXWindowSnapshot]) -> [AXWindow] {
+    func merge(_ snapshots: [AXWindowSnapshot], isFullEnumeration: Bool) -> [AXWindow] {
+        let replacements = isFullEnumeration ? noIDReplacements(in: snapshots) : [:]
         var alive: [AXWindow] = []
         var seen = Set<ObjectIdentifier>()
-        /// 一轮枚举中，同一个无-wid 旧窗口最多接纳一个全新的 element。
-        /// 否则两个恰好同标题/同 frame 的新窗口会依次命中同一唯一候选而被错误压扁。
-        var claimedNoIDAliasTargets = Set<ObjectIdentifier>()
         func append(_ window: AXWindow) {
             guard seen.insert(ObjectIdentifier(window)).inserted else { return }
             alive.append(window)
@@ -149,10 +147,7 @@ final class AppRecord {
                 twin.apply(snapshot)
                 adopt(snapshot.element, for: twin)
                 append(twin)
-            } else if let twin = uniqueNoIDAliasCandidate(for: snapshot),
-                      claimedNoIDAliasTargets.insert(ObjectIdentifier(twin)).inserted {
-                // 没有 CGWindowID 时只接受“结构签名完全一致且全 app 唯一”的候选。
-                // 这是为 AX element 重建准备的兜底，不能退化成按标题匹配。
+            } else if let twin = replacements[snapshot.element] {
                 Log.write("无 wid 的 AX alias 合并 \(name) — \(snapshot.title.isEmpty ? "(无标题)" : snapshot.title)")
                 twin.apply(snapshot)
                 adopt(snapshot.element, for: twin)
@@ -250,10 +245,25 @@ final class AppRecord {
         }
     }
 
-    private func uniqueNoIDAliasCandidate(for snapshot: AXWindowSnapshot) -> AXWindow? {
-        guard snapshot.windowID == nil else { return nil }
-        let candidates = allWindows().filter { $0.isConservativeAliasCandidate(for: snapshot) }
-        return candidates.count == 1 ? candidates[0] : nil
+    /// 合并前先判定双向唯一的替换关系。同批新窗口、仍有别名出现在本轮的窗口，以及
+    /// 同时匹配多个新元素的旧窗口，都不能靠标题和尺寸认作同一窗口。
+    private func noIDReplacements(in snapshots: [AXWindowSnapshot]) -> [AXUIElement: AXWindow] {
+        let present = Set(snapshots.compactMap { windows[$0.element] }.map(ObjectIdentifier.init))
+        let previous = allWindows().filter { $0.cgWindowID == nil }
+        guard previous.contains(where: { !present.contains(ObjectIdentifier($0)) }) else { return [:] }
+
+        var candidates: [AXUIElement: AXWindow] = [:]
+        var matchesByWindow: [ObjectIdentifier: Set<AXUIElement>] = [:]
+        for snapshot in snapshots where snapshot.windowID == nil && windows[snapshot.element] == nil {
+            let matches = previous.filter { $0.isConservativeAliasCandidate(for: snapshot) }
+            for window in matches {
+                matchesByWindow[ObjectIdentifier(window), default: []].insert(snapshot.element)
+            }
+            if matches.count == 1, !present.contains(ObjectIdentifier(matches[0])) {
+                candidates[snapshot.element] = matches[0]
+            }
+        }
+        return candidates.filter { matchesByWindow[ObjectIdentifier($0.value)]?.count == 1 }
     }
 
     private func invalidateElementDiscovery(_ element: AXUIElement) {

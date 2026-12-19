@@ -1,5 +1,15 @@
 import AppKit
 
+// 纯逻辑回归测试不需要启动图形会话。
+if CommandLine.arguments.contains("--docktest") {
+    Diagnostics.dockTest()
+    exit(0)
+}
+if CommandLine.arguments.contains("--mrutest") {
+    Diagnostics.mruTest()
+    exit(0)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
@@ -38,10 +48,6 @@ if CommandLine.arguments.contains("--captest") {
 }
 if CommandLine.arguments.contains("--list") {
     Diagnostics.list()
-    exit(0)
-}
-if CommandLine.arguments.contains("--mrutest") {
-    Diagnostics.mruTest()
     exit(0)
 }
 

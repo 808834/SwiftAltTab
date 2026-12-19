@@ -309,7 +309,8 @@ final class WindowStore {
                       record.isCurrentElementDiscovery(element, generation: elementGeneration) else { return }
                 guard WindowFilter.accepts(snapshot),
                       WindowFilter.passesLevelCheck(snapshot.windowID, levels: space.result.levels) else { return }
-                guard let window = self.mergeSnapshots([snapshot], into: record).first else { return }
+                guard let window = self.mergeSnapshots([snapshot], into: record,
+                                                       isFullEnumeration: false).first else { return }
                 self.insertIfNeeded(window)
                 let allowsTouch = mruGeneration.map { self.isCurrentMRUEvent($0) } ?? true
                 if thenTouch && allowsTouch {
@@ -387,7 +388,7 @@ final class WindowStore {
     }
 
     private func insertIfNeeded(_ window: AXWindow) {
-        logRestoration(reducer.insertIfNeeded(window, freezeOrdering: freezeOrdering), for: window)
+        logRestoration(reducer.insertIfNeeded(window), for: window)
     }
 
     private func logRestoration(_ insertion: WindowReducer.Insertion, for window: AXWindow) {
@@ -401,11 +402,12 @@ final class WindowStore {
 
     /// 把 AX 快照合并进 app 的窗口表，并在 WindowServer 为同一物理窗口换号时撤销旧缩略图。
     /// 该细节留在 WindowStore：AppRecord 只维护 AX 身份，缩略图缓存不应反向渗入它的接口。
-    private func mergeSnapshots(_ snapshots: [AXWindowSnapshot], into record: AppRecord) -> [AXWindow] {
+    private func mergeSnapshots(_ snapshots: [AXWindowSnapshot], into record: AppRecord,
+                                isFullEnumeration: Bool) -> [AXWindow] {
         let previousIDs = Dictionary(uniqueKeysWithValues: record.allWindows().map {
             (ObjectIdentifier($0), $0.cgWindowID)
         })
-        let merged = record.merge(snapshots)
+        let merged = record.merge(snapshots, isFullEnumeration: isFullEnumeration)
         for window in merged {
             let key = ObjectIdentifier(window)
             let previousID: CGWindowID? = previousIDs[key] ?? nil
@@ -573,7 +575,7 @@ final class WindowStore {
             Log.write("\(record.name) 枚举成功但列表为空（\(missing) 窗 CG 也看不到）—— 按缺席计数")
         }
         var changed = false
-        let merged = mergeSnapshots(kept, into: record)
+        let merged = mergeSnapshots(kept, into: record, isFullEnumeration: true)
         record.pruneStaleAliases(afterSuccessfulEnumeration: kept)
         for window in merged where !mru.contains(where: { $0 === window }) {
             insertIfNeeded(window)

@@ -11,6 +11,20 @@ IDENTITY="${SWIFTALTTAB_IDENTITY:-SwiftAltTab Self Signed}"
 
 # 构建模式：release（默认，-O 全模块优化，慢）/ dev（-Onone，快得多，用于反复调试）
 MODE="${1:-release}"
+if [[ "$MODE" == "stage-release" ]]; then
+    OUT="build/release/$NAME.app"
+    BIN="$OUT/Contents/MacOS/$NAME"
+fi
+
+# 在写入 build/ 前检查原签名身份，避免钥匙串不可用时覆盖上一次可用的构建。
+reuse_installed=false
+if [[ "$MODE" != "stage-release" && -z "${SWIFTALTTAB_IDENTITY:-}" && -d "/Applications/$NAME.app" ]]; then
+    installed_req=$(codesign -dr - "/Applications/$NAME.app" 2>&1)
+    if [[ "$installed_req" == *'certificate leaf = H"'* ]]; then
+        /bin/bash Tools/sign_like_installed.sh --check
+        reuse_installed=true
+    fi
+fi
 
 # 注意：不做 rm -rf build —— 保持 .app 路径稳定，减少 TCC / LaunchServices 抖动
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
@@ -44,8 +58,16 @@ echo "▸ 拷贝 Info.plist / 图标…"
 cp Resources/Info.plist "$OUT/Contents/Info.plist"
 cp Resources/AppIcon.icns "$OUT/Contents/Resources/"
 
+# 编译环境无法访问登录钥匙串时，只暂存正式版，安装时再用原证书签名。
+if [[ "$MODE" == "stage-release" ]]; then
+    echo "✅ 正式版已暂存到 $OUT，可在登录会话执行：bash Tools/install.sh --staged"
+    exit 0
+fi
+
 # 稳定签名：证书不变则「辅助功能」授权可跨重建保留；ad-hoc 每次重建都会失效
-if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$IDENTITY"; then
+if [[ "$reuse_installed" == true ]]; then
+    /bin/bash Tools/sign_like_installed.sh
+elif [[ -n "${SWIFTALTTAB_IDENTITY:-}" ]] || security find-identity -v -p codesigning 2>/dev/null | grep -F "$IDENTITY" >/dev/null; then
     echo "▸ 签名 (稳定标识: $IDENTITY)…"
     codesign --force --identifier "$BUNDLE_ID" --sign "$IDENTITY" "$OUT" >/dev/null
 else

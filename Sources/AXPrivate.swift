@@ -65,6 +65,8 @@ extension AXUIElement {
         return (raw as! CFString) as String
     }
 
+    var axURL: URL? { copyRaw(kAXURLAttribute) as? URL }
+
     func boolAttribute(_ name: String) -> Bool? {
         guard let raw = copyRaw(name) else { return nil }
         if CFGetTypeID(raw) == CFBooleanGetTypeID() { return CFBooleanGetValue((raw as! CFBoolean)) }
