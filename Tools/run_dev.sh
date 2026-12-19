@@ -21,7 +21,7 @@ APP="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
 BIN="$APP/Contents/MacOS/$NAME"
 INSTALLED_BIN="/Applications/$NAME.app/Contents/MacOS/$NAME"
 
-[[ -x "$BIN" ]] || { echo "✗ 找不到可执行文件：$BIN（请先运行 bash build.sh dev 或 bash build.sh）" >&2; exit 1; }
+[[ -x "$BIN" ]] || { echo "✗ 找不到可执行文件：${BIN}（请先运行 bash build.sh dev 或 bash build.sh）" >&2; exit 1; }
 
 ME="$(/usr/bin/id -u)"
 CONSOLE_OWNER="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || echo "")"

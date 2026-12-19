@@ -1,28 +1,146 @@
 import AppKit
 import CoreGraphics
 
-/// 切换器状态机：呼出面板 → 键盘导航 → 切换 / 取消。
+/// 切换器状态机：呼出会话（默认 120 ms 静默待显）→ 键盘导航 → 切换 / 取消。
 ///
-/// 与旧实现的关键差别：
+/// 关键设计：
 /// - 数据来自 `WindowStore` 的 MRU 快照，**默认选中第 2 项**（上一个窗口），
 ///   这样「按住 Option 敲一下 Tab 松开」就能回到上一个窗口 —— Alt+Tab 的核心手感。
-/// - 快照只在 idle → showing 时取一次，之后按 Tab 不重新枚举，列表不会在眼前跳动。
-/// - 面板复用单例，`NSWindowDelegate` 取代了每次都注册且从不移除的 NotificationCenter 观察者。
+/// - **快速盲切零闪烁**：首次 `Option+Tab` 先进入 `120 ms` 待显期（冻结快照并计算目标下标，但不构建面板）；
+///   在此期间松开 `Option` 直接完成窗口切换，不创建也不闪现面板；按住超过 `120 ms` 或继续按第 2 下 `Tab` /
+///   导航键时立即构建并弹出面板。
+/// - 快照只在 `idle → active` 时取一次，之后按 Tab 不重新枚举，列表不会在眼前跳动。
 final class SwitcherController: NSObject {
+
+    /// 默认延迟显出阈值：覆盖人手快速敲击 `Option+Tab` 并释放的盲切窗口，消除面板闪屏。
+    static let panelShowDelay: DispatchTimeInterval = .milliseconds(120)
+
+    /// 面板展示周期的纯逻辑状态机（无 AppKit 依赖，便于直接做确定性回归测试）。
+    struct Presentation {
+        enum Phase: Equatable {
+            case idle
+            case pending(windowCount: Int)
+            case visible(windowCount: Int)
+        }
+
+        enum Effect: Equatable {
+            case none
+            case scheduleReveal
+            case revealNow
+            case updateSelection
+            case confirm(index: Int?)
+            case cancel
+        }
+
+        private(set) var phase: Phase = .idle
+        private(set) var selectedIndex = 0
+
+        /// 会话是否处于活跃期（含待显期与已上屏期，输入层在此期间需拦截导航键与松开事件）。
+        var isActive: Bool {
+            if case .idle = phase { return false }
+            return true
+        }
+
+        /// 面板是否已经实例化上屏。
+        var isPanelVisible: Bool {
+            if case .visible = phase { return true }
+            return false
+        }
+
+        var windowCount: Int {
+            switch phase {
+            case .idle: return 0
+            case .pending(let count), .visible(let count): return count
+            }
+        }
+
+        mutating func begin(windowCount: Int, forward: Bool, delayed: Bool) -> Effect {
+            guard windowCount > 1 else { return .none }
+            selectedIndex = forward ? min(1, windowCount - 1) : windowCount - 1
+            if delayed {
+                phase = .pending(windowCount: windowCount)
+                return .scheduleReveal
+            }
+            phase = .visible(windowCount: windowCount)
+            return .revealNow
+        }
+
+        mutating func revealTimerFired() -> Effect {
+            guard case .pending(let count) = phase else { return .none }
+            phase = .visible(windowCount: count)
+            return .revealNow
+        }
+
+        mutating func step(_ delta: Int) -> Effect {
+            switch phase {
+            case .idle:
+                return .none
+            case .pending(let count):
+                selectedIndex = (selectedIndex + delta + count) % count
+                phase = .visible(windowCount: count)
+                return .revealNow
+            case .visible(let count):
+                selectedIndex = (selectedIndex + delta + count) % count
+                return .updateSelection
+            }
+        }
+
+        mutating func select(index: Int) -> Effect {
+            switch phase {
+            case .idle:
+                return .none
+            case .pending(let count):
+                selectedIndex = min(max(index, 0), count - 1)
+                phase = .visible(windowCount: count)
+                return .revealNow
+            case .visible(let count):
+                selectedIndex = min(max(index, 0), count - 1)
+                return .updateSelection
+            }
+        }
+
+        /// 跨行移动前需确保面板已排版；若刚从待显期转为可见则返回 `true` 由外部先构建网格。
+        mutating func promoteToVisibleIfPending() -> Bool {
+            guard case .pending(let count) = phase else { return false }
+            phase = .visible(windowCount: count)
+            return true
+        }
+
+        mutating func updateSelectedIndex(_ index: Int) {
+            guard isActive, (0..<windowCount).contains(index) else { return }
+            selectedIndex = index
+        }
+
+        /// 松开修饰键可能同时来自 event tap 和 watchdog，切回 `.idle` 保证只确认一次。
+        mutating func confirm() -> Effect {
+            guard isActive else { return .none }
+            let count = windowCount
+            let target = (0..<count).contains(selectedIndex) ? selectedIndex : nil
+            phase = .idle
+            selectedIndex = 0
+            return .confirm(index: target)
+        }
+
+        mutating func cancel() -> Effect {
+            guard isActive else { return .none }
+            phase = .idle
+            selectedIndex = 0
+            return .cancel
+        }
+    }
 
     private let input = InputCoordinator()
     private let watchdog = ModifierWatchdog()
     private let session = SwitcherSession.shared
 
+    private var presentation = Presentation()
+    private var pendingWindows: [SwitcherSession.Card] = []
+    private var revealWorkItem: DispatchWorkItem?
+
     private var panel: SwitcherPanel?
     private var grid: WindowGridView?
     private var scrollView: NSScrollView?
     private var cards: [WindowCardView] = []
-    private var selectedIndex = 0
-    /// `holdReleased` 可能同时来自 event tap 和 watchdog，用它保证 confirm 只跑一次
-    private var confirmGuard = false
-
-    private(set) var isVisible = false
 
     /// 单行最多铺多宽（超出则换行），以及最多显示几行（超出则滚动）
     private let maxVisibleRows = 4
@@ -30,7 +148,7 @@ final class SwitcherController: NSObject {
     // MARK: - 启动
 
     func start() {
-        input.isPanelVisible = { [weak self] in self?.isVisible ?? false }
+        input.isPanelVisible = { [weak self] in self?.presentation.isActive ?? false }
         input.onEvent = { [weak self] event in self?.handle(event) }
         input.onModeChange = { [weak self] _ in self?.cancel() }
         input.start()
@@ -52,19 +170,22 @@ final class SwitcherController: NSObject {
         switch event {
         case .trigger(let action):
             let forward = action == .cycleForward
-            if isVisible { moveSelection(forward ? 1 : -1) }
-            else { show(forward: forward, hold: .maskAlternate) }
+            if presentation.isActive {
+                apply(presentation.step(forward ? 1 : -1))
+            } else {
+                show(forward: forward, hold: .maskAlternate)
+            }
 
         case .navigate(let key):
-            guard isVisible else { return }
+            guard presentation.isActive else { return }
             switch key {
-            case .previous:      moveSelection(-1)
-            case .next:          moveSelection(1)
+            case .previous:      apply(presentation.step(-1))
+            case .next:          apply(presentation.step(1))
             case .rowUp:         moveRow(-1)
             case .rowDown:       moveRow(1)
             case .escape:        cancel()
             case .confirm:       confirm()
-            case .digit(let n):  selectIndex(n)
+            case .digit(let n):  apply(presentation.select(index: n))
             }
 
         case .holdReleased:
@@ -75,63 +196,98 @@ final class SwitcherController: NSObject {
         }
     }
 
-    /// 菜单栏「显示切换器」入口。
+    /// 菜单栏「显示切换器」与调试入口。
     ///
-    /// 注意 hold 传空：这条路径下用户没有按住 Option，
-    /// 若照常启动 ModifierWatchdog，它会立刻判定「持有键已松开」而秒关面板。
+    /// 注意 hold 传空且立即显示：这条路径下用户没有按住 Option，直接上屏而不延迟；
+    /// 若已经在待显期则立即把面板显出来。
     func showFromMenu() {
-        guard !isVisible else { return }
+        if presentation.isActive {
+            apply(presentation.revealTimerFired())
+            return
+        }
         show(forward: true, hold: [])
+    }
+
+    // MARK: - 状态副作用应用
+
+    private func apply(_ effect: Presentation.Effect) {
+        switch effect {
+        case .none:
+            break
+        case .scheduleReveal:
+            schedulePanelReveal()
+        case .revealNow:
+            revealPendingPanelNow()
+        case .updateSelection:
+            updateSelection()
+        case .confirm(let targetIndex):
+            hidePanel()
+            session.finish(selecting: targetIndex)
+        case .cancel:
+            hidePanel()
+            session.finish(selecting: nil)
+        }
+    }
+
+    private func schedulePanelReveal() {
+        revealWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.apply(self.presentation.revealTimerFired())
+        }
+        revealWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.panelShowDelay, execute: item)
+    }
+
+    private func revealPendingPanelNow() {
+        revealWorkItem?.cancel()
+        revealWorkItem = nil
+        guard panel == nil, !pendingWindows.isEmpty else {
+            updateSelection()
+            return
+        }
+        let windows = pendingWindows
+        pendingWindows = []
+        buildPanel(windows: windows)
+        updateSelection()
     }
 
     // MARK: - 导航
 
-    private func moveSelection(_ direction: Int) {
-        guard !cards.isEmpty else { return }
-        selectedIndex = (selectedIndex + direction + cards.count) % cards.count
-        updateSelection()
-    }
-
     /// 上下键在行之间移动：取当前卡片的水平中心，在目标行里选水平位置最接近的一张。
-    /// 卡片宽度不一，所以不能按列号平移。单行时上下键无效。
+    /// 卡片宽度不一，所以不能按列号平移。若仍在待显期则立即构建网格后再换行。
     private func moveRow(_ delta: Int) {
+        guard presentation.isActive else { return }
+        if presentation.promoteToVisibleIfPending() {
+            revealPendingPanelNow()
+        }
         guard let grid, !cards.isEmpty, grid.rowCount() > 1 else { return }
-        guard let row = grid.rowIndex(ofCard: selectedIndex) else { return }
-        let centerX = cards[selectedIndex].frame.midX
+        let current = presentation.selectedIndex
+        guard cards.indices.contains(current),
+              let row = grid.rowIndex(ofCard: current) else { return }
+        let centerX = cards[current].frame.midX
         let targetRow = (row + delta + grid.rowCount()) % grid.rowCount()
         guard let target = grid.card(inRow: targetRow, nearestTo: centerX) else { return }
-        selectedIndex = target
-        updateSelection()
-    }
-
-    private func selectIndex(_ index: Int) {
-        guard !cards.isEmpty else { return }
-        selectedIndex = min(max(index, 0), cards.count - 1)
+        presentation.updateSelectedIndex(target)
         updateSelection()
     }
 
     private func updateSelection() {
-        for (i, card) in cards.enumerated() { card.setHighlighted(i == selectedIndex) }
-        guard cards.indices.contains(selectedIndex) else { return }
+        let selected = presentation.selectedIndex
+        for (i, card) in cards.enumerated() { card.setHighlighted(i == selected) }
+        guard cards.indices.contains(selected) else { return }
         // 选中项滚出视野时自动滚入
-        cards[selectedIndex].scrollToVisible(cards[selectedIndex].bounds.insetBy(dx: -12, dy: -12))
+        cards[selected].scrollToVisible(cards[selected].bounds.insetBy(dx: -12, dy: -12))
     }
 
     // MARK: - 确认 / 取消
 
     private func confirm() {
-        guard isVisible, !confirmGuard else { return }
-        confirmGuard = true
-        let targetIndex = cards.indices.contains(selectedIndex) ? selectedIndex : nil
-        hidePanel()
-        session.finish(selecting: targetIndex)
+        apply(presentation.confirm())
     }
 
     private func cancel() {
-        guard isVisible else { return }
-        confirmGuard = true
-        hidePanel()
-        session.finish(selecting: nil)
+        apply(presentation.cancel())
     }
 
     // MARK: - 呼出
@@ -143,16 +299,12 @@ final class SwitcherController: NSObject {
             if case .unavailable = start { OnboardingWindowController.shared.show() }
             return
         }
-        isVisible = true
-        confirmGuard = false
 
-        buildPanel(windows: windows)
-
-        // Windows Alt+Tab 语义：
-        // 前进 → 默认选中 MRU[1]（上一个窗口），按一次松开就是在两个窗口间来回切
-        // 后退 → 默认选中最后一项
-        selectedIndex = forward ? min(1, cards.count - 1) : cards.count - 1
-        updateSelection()
+        pendingWindows = windows
+        // 仅在按住修饰键呼出且无需抢 keyWindow（CGEventTap 主路径）时启用延迟显出；
+        // 菜单呼出或 Carbon 降级模式（面板需立即 makeKey 才能收导航键）直接上屏。
+        let shouldDelay = !hold.isEmpty && !input.panelNeedsKeyWindow
+        apply(presentation.begin(windowCount: windows.count, forward: forward, delayed: shouldDelay))
 
         // 只有「按住修饰键呼出」的路径才需要松开确认的兜底轮询；
         // 菜单呼出时 hold 为空，靠 Esc / Return / 点击结束
@@ -273,7 +425,7 @@ final class SwitcherController: NSObject {
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
+            context.duration = 0.09
             panel.animator().alphaValue = 1
         }
         // 只有 Carbon 降级模式需要抢键盘焦点；tap 模式下面板保持非 key
@@ -289,8 +441,10 @@ final class SwitcherController: NSObject {
     }
 
     private func hidePanel() {
+        revealWorkItem?.cancel()
+        revealWorkItem = nil
+        pendingWindows = []
         watchdog.stop()
-        isVisible = false
         cards = []
         grid = nil
         scrollView = nil
@@ -336,7 +490,7 @@ final class SwitcherController: NSObject {
 extension SwitcherController: NSWindowDelegate {
     /// 仅在 Carbon 降级模式（面板是 key window）下会触发：点了别处就当取消
     func windowDidResignKey(_ notification: Notification) {
-        guard isVisible else { return }
+        guard presentation.isPanelVisible else { return }
         cancel()
     }
 }

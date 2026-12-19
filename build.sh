@@ -60,7 +60,7 @@ cp Resources/AppIcon.icns "$OUT/Contents/Resources/"
 
 # 编译环境无法访问登录钥匙串时，只暂存正式版，安装时再用原证书签名。
 if [[ "$MODE" == "stage-release" ]]; then
-    echo "✅ 正式版已暂存到 $OUT，可在登录会话执行：bash Tools/install.sh --staged"
+    echo "✅ 正式版已暂存到 ${OUT}，可在登录会话执行：bash Tools/install.sh --staged"
     exit 0
 fi
 

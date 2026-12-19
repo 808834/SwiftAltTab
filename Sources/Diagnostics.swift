@@ -430,6 +430,38 @@ enum Diagnostics {
         _ = incrementalRecord.merge([second], isFullEnumeration: false)
         expect(incrementalRecord.allWindows().count == 2, "单个 AX 事件没有全量观测，不合并两个无 wid 的窗口")
 
+        // 切换器面板延迟显出状态机：快速盲切零闪烁，按住超时或继续按 Tab / 导航键立即显出。
+        var quickSwitch = SwitcherController.Presentation()
+        expect(quickSwitch.begin(windowCount: 4, forward: true, delayed: true) == .scheduleReveal,
+               "首次 Option+Tab 进入待显期而非立即建窗")
+        expect(quickSwitch.isActive && !quickSwitch.isPanelVisible && quickSwitch.selectedIndex == 1,
+               "待显期内会话已激活并默认指向第 2 个窗口，但面板未上屏")
+        expect(quickSwitch.confirm() == .confirm(index: 1) && !quickSwitch.isActive,
+               "待显期内快速松开直接确认第 2 个窗口，全程不上屏")
+        expect(quickSwitch.confirm() == .none, "tap 与 watchdog 双重触发松开时只确认一次")
+
+        var holdReveal = SwitcherController.Presentation()
+        _ = holdReveal.begin(windowCount: 3, forward: true, delayed: true)
+        expect(holdReveal.revealTimerFired() == .revealNow && holdReveal.isPanelVisible && holdReveal.selectedIndex == 1,
+               "按住超过阈值后显出面板，保持选中第 2 个窗口")
+        expect(holdReveal.step(1) == .updateSelection && holdReveal.selectedIndex == 2,
+               "已上屏后再按 Tab 仅更新高亮，不重复建窗")
+
+        var secondTabReveal = SwitcherController.Presentation()
+        _ = secondTabReveal.begin(windowCount: 4, forward: true, delayed: true)
+        expect(secondTabReveal.step(1) == .revealNow && secondTabReveal.isPanelVisible && secondTabReveal.selectedIndex == 2,
+               "待显期内按第 2 下 Tab 立即弹出面板并推进到第 3 个窗口")
+        expect(secondTabReveal.revealTimerFired() == .none, "提前弹窗后原延迟定时器不再重复触发")
+
+        var pendingEsc = SwitcherController.Presentation()
+        _ = pendingEsc.begin(windowCount: 3, forward: false, delayed: true)
+        expect(pendingEsc.selectedIndex == 2 && pendingEsc.cancel() == .cancel && !pendingEsc.isActive,
+               "待显期内按 Esc 静默取消，不闪现面板")
+
+        var immediateMenu = SwitcherController.Presentation()
+        expect(immediateMenu.begin(windowCount: 3, forward: true, delayed: false) == .revealNow && immediateMenu.isPanelVisible,
+               "菜单呼出或 Carbon 降级模式直接立即上屏")
+
         print("")
         print(failed == 0 ? "✅ MRU 不变量全部通过" : "❌ \(failed) 项断言失败")
         if failed > 0 { exit(1) }

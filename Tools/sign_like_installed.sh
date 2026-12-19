@@ -20,7 +20,7 @@ elif [[ -n "$mode" && "$mode" != "--check" ]]; then
 fi
 
 [[ -d "$installed" ]] || {
-    echo "✗ 未找到 $installed，无法提取已安装版证书指纹。" >&2
+    echo "✗ 未找到 ${installed}，无法提取已安装版证书指纹。" >&2
     exit 1
 }
 
