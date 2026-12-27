@@ -9,6 +9,7 @@ import CoreGraphics
 /// - **Tab 漏进前台 app**：`.defaultTap` 可以吞掉事件，vim 之类不会收到多余的 Tab
 final class EventTapHotkeyEngine: HotkeyEngine {
     var onEvent: ((HotkeyEvent) -> Void)?
+    var onUserKeyActivity: (() -> Void)?
     var isPanelVisible: () -> Bool = { false }
     var bindings: [HotkeyAction: HotkeyBinding] = HotkeyBinding.defaults
 
@@ -106,6 +107,7 @@ final class EventTapHotkeyEngine: HotkeyEngine {
         }
 
         if type == .keyDown || type == .flagsChanged { dockClick.cancel() }
+        if type == .keyDown { onUserKeyActivity?() }
         let flags = event.flags
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let visible = isPanelVisible()

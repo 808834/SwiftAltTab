@@ -91,6 +91,8 @@ final class AXWindow {
     var frame: CGRect
     /// 每次呼出面板前由 `SpaceProbe` 刷新
     var isOnCurrentSpace: Bool = true
+    /// 全局单调使用序号（由 `WindowStore` 在主线程维护，供窗口与浏览器最近标签跨类型混排）。
+    var lastUsedTick: UInt64 = 0
     var appName: String { runningApp.localizedName ?? "?" }
     var appIcon: NSImage? { runningApp.icon }
 

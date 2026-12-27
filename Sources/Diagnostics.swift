@@ -62,6 +62,120 @@ enum Diagnostics {
         expect(Dock.select([1, 2], focused: 3, screen: screen) == nil, "焦点在弹窗时不动主窗口")
         expect(Dock.select([4], focused: nil, screen: screen) == nil, "忽略其他桌面的窗口")
         expect(Dock.select([], focused: 1, screen: screen) == nil, "没有展开窗口时允许恢复")
+
+        // Dock 悬停并列预览几何、走廊与匹配回归测试
+        let display = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let visible = CGRect(x: 0, y: 74, width: 1512, height: 870)
+        expect(DockPreviewLayout.detectEdge(iconRect: CGRect(x: 720, y: 12, width: 52, height: 52),
+                                            screenFrame: display) == .bottom, "识别底部 Dock")
+        expect(DockPreviewLayout.detectEdge(iconRect: CGRect(x: 10, y: 460, width: 52, height: 52),
+                                            screenFrame: display) == .left, "识别左侧 Dock")
+        expect(DockPreviewLayout.detectEdge(iconRect: CGRect(x: 1450, y: 460, width: 52, height: 52),
+                                            screenFrame: display) == .right, "识别右侧 Dock")
+
+        let row3 = DockPreviewLayout.computeRow(aspects: [1.6, 1.6, 0.8], maxContentWidth: 1400)
+        expect(row3.cardSizes.count == 3 && !row3.needsHorizontalScroll
+               && row3.thumbHeight == DockPreviewLayout.defaultThumbHeight,
+               "多窗口常规数量按原始高度水平并列")
+        let expectedRow3W = row3.cardSizes.reduce(0) { $0 + $1.width } + DockPreviewLayout.cardSpacing * 2
+        expect(abs(row3.contentWidth - expectedRow3W) < 0.5, "并列总宽度等于各卡片宽度与间距之和")
+
+        let row7 = DockPreviewLayout.computeRow(aspects: Array(repeating: 1.6, count: 7), maxContentWidth: 1200)
+        expect(!row7.needsHorizontalScroll
+               && row7.thumbHeight < DockPreviewLayout.defaultThumbHeight
+               && row7.thumbHeight >= DockPreviewLayout.minThumbHeight
+               && row7.contentWidth <= 1200,
+               "窗口较多时等比缩小以维持单行完整并列")
+
+        let row16 = DockPreviewLayout.computeRow(aspects: Array(repeating: 1.6, count: 16), maxContentWidth: 1200)
+        expect(row16.needsHorizontalScroll
+               && row16.thumbHeight == DockPreviewLayout.minThumbHeight
+               && row16.viewportWidth == 1200,
+               "窗口极多时触底最小尺寸并启用横向滚动")
+
+        let centerIcon = CGRect(x: 730, y: 12, width: 52, height: 52)
+        let widePanel = DockPreviewLayout.panelFrame(panelSize: CGSize(width: 720, height: 193),
+                                                     iconRect: centerIcon,
+                                                     screenFrame: display,
+                                                     visibleFrame: visible,
+                                                     edge: .bottom)
+        expect(abs(widePanel.midX - centerIcon.midX) <= 1
+               && widePanel.minY == centerIcon.maxY + DockPreviewLayout.bottomGap,
+               "底部 Dock 预览面板居中对齐于图标上方")
+
+        let cornerIcon = CGRect(x: 28, y: 12, width: 52, height: 52)
+        let clampedPanel = DockPreviewLayout.panelFrame(panelSize: CGSize(width: 720, height: 193),
+                                                        iconRect: cornerIcon,
+                                                        screenFrame: display,
+                                                        visibleFrame: visible,
+                                                        edge: .bottom)
+        expect(clampedPanel.minX >= display.minX + DockPreviewLayout.screenMargin,
+               "靠边图标的多窗口宽面板自动贴边夹紧不越屏")
+
+        // 从 52pt 窄图标斜向移往 720pt 宽面板最右侧卡片的连线中点必须位于安全走廊内
+        let diagonalMid = CGPoint(x: (centerIcon.midX + widePanel.maxX - 30) / 2,
+                                  y: (centerIcon.midY + widePanel.minY) / 2)
+        expect(DockPreviewLayout.isInsideCorridor(point: diagonalMid,
+                                                  iconRect: centerIcon,
+                                                  panelFrame: widePanel,
+                                                  edge: .bottom),
+               "斜向移往并列最外侧窗口卡片时不脱离悬停走廊")
+        let neighborDockPoint = CGPoint(x: centerIcon.maxX + 60, y: centerIcon.midY)
+        expect(!DockPreviewLayout.isInsideCorridor(point: neighborDockPoint,
+                                                   iconRect: centerIcon,
+                                                   panelFrame: widePanel,
+                                                   edge: .bottom),
+               "沿 Dock 横向滑到相邻图标时不误判为当前图标走廊")
+
+        let runningApps: [DockAppMatcher.AppDescriptor] = [
+            .init(pid: 101, standardizedPath: "/Applications/Demo.app",
+                  resolvedPath: "/Applications/Demo.app",
+                  bundleIdentifier: "com.example.demo", localizedName: "Demo"),
+            .init(pid: 102, standardizedPath: "/Users/test/build/Demo.app",
+                  resolvedPath: "/Users/test/build/Demo.app",
+                  bundleIdentifier: "com.example.demo", localizedName: "Demo"),
+            .init(pid: 103, standardizedPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+                  resolvedPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+                  bundleIdentifier: "com.apple.Safari", localizedName: "Safari"),
+            .init(pid: 104, standardizedPath: "/System/Library/CoreServices/Finder.app",
+                  resolvedPath: "/System/Library/CoreServices/Finder.app",
+                  bundleIdentifier: "com.apple.finder", localizedName: "访达"),
+        ]
+        let demoIcon = DockIconIdentity(url: URL(fileURLWithPath: "/Applications/Demo.app"),
+                                        bundleIdentifier: "com.example.demo", title: "Demo")
+        expect(DockAppMatcher.matchingPIDs(for: demoIcon, in: runningApps) == [101],
+               "同名多副本应用优先按精确路径隔离")
+        let safariIcon = DockIconIdentity(
+            url: URL(fileURLWithPath: "/Applications/Safari.app"),
+            bundleIdentifier: "com.apple.Safari",
+            title: "Safari",
+            resolvedPathOverride: "/Applications/Safari.app"
+        )
+        expect(DockAppMatcher.matchingPIDs(for: safariIcon, in: runningApps) == [103],
+               "Cryptex 系统应用可通过 BundleID 兜底匹配")
+        let finderIcon = DockIconIdentity(url: nil, bundleIdentifier: nil, title: "访达")
+        expect(DockAppMatcher.matchingPIDs(for: finderIcon, in: runningApps) == [104],
+               "无 URL 的访达图标可按本地化标题匹配")
+
+        expect(DockPreviewLayout.flyoutOffset(for: .bottom, distance: 16) == CGPoint(x: 0, y: -16)
+               && DockPreviewLayout.flyoutOffset(for: .left, distance: 16) == CGPoint(x: -16, y: 0)
+               && DockPreviewLayout.flyoutOffset(for: .right, distance: 16) == CGPoint(x: 16, y: 0),
+               "入场与退场动画偏移朝向对应 Dock 边缘")
+        let slideRight = DockPreviewLayout.switchContentOffset(
+            from: CGRect(x: 200, y: 98, width: 240, height: 190),
+            to: CGRect(x: 520, y: 98, width: 460, height: 190),
+            edge: .bottom,
+            distance: 16
+        )
+        let slideLeft = DockPreviewLayout.switchContentOffset(
+            from: CGRect(x: 520, y: 98, width: 460, height: 190),
+            to: CGRect(x: 200, y: 98, width: 240, height: 190),
+            edge: .bottom,
+            distance: 16
+        )
+        expect(slideRight == CGPoint(x: 16, y: 0) && slideLeft == CGPoint(x: -16, y: 0),
+               "跨图标切换时内容顺应移动方向滑入")
+
         if failures > 0 { exit(1) }
     }
 
@@ -461,6 +575,123 @@ enum Diagnostics {
         var immediateMenu = SwitcherController.Presentation()
         expect(immediateMenu.begin(windowCount: 3, forward: true, delayed: false) == .revealNow && immediateMenu.isPanelVisible,
                "菜单呼出或 Carbon 降级模式直接立即上屏")
+
+        // MS Edge 最近 3 个标签页混排与去重不变量回归测试
+        final class DummyToken {}
+        let edgeToken1 = DummyToken(), edgeToken2 = DummyToken(), termToken = DummyToken()
+        let edgeKey1 = ObjectIdentifier(edgeToken1)
+        let edgeKey2 = ObjectIdentifier(edgeToken2)
+        let termKey = ObjectIdentifier(termToken)
+
+        var tickSeed: UInt64 = 10
+        func nextTick() -> UInt64 { tickSeed += 1; return tickSeed }
+
+        func makeEdgeWin(_ id: String = "w1", frame: CGRect = CGRect(x: 0, y: 0, width: 1200, height: 800),
+                         active: Int, tabs: [(String, String)]) -> EdgeTabTracker.BrowserWindowSnapshot {
+            let list = tabs.enumerated().map { idx, pair in
+                EdgeTabTracker.TabSnapshot(id: pair.0, index: idx + 1, title: pair.1)
+            }
+            let activeTitle = (active >= 1 && active <= list.count) ? list[active - 1].title : ""
+            return EdgeTabTracker.BrowserWindowSnapshot(id: id, title: activeTitle, frame: frame,
+                                                        activeTabIndex: active, tabs: list)
+        }
+
+        func labels(_ entries: [EdgeTabTracker.MergedEntry]) -> [String] {
+            entries.map { entry in
+                switch entry {
+                case .hostWindow(let k): return k == termKey ? "Terminal" : "EdgeWindow"
+                case .edgeTab(_, let t): return "\(t.tabID)\(t.isActiveInWindow ? "*" : "")"
+                }
+            }
+        }
+
+        var edgeTracker = EdgeTabTracker()
+        let fiveTabs = [("t1", "文档"), ("t2", "搜索"), ("t3", "仓库"), ("t4", "邮件"), ("t5", "日志")]
+
+        // 1. 无快照时退回普通窗口模式
+        let fallbackEntries = edgeTracker.merge(hosts: [
+            .init(key: edgeKey1, cgWindowID: 101, isEdge: true, title: "文档 - Edge",
+                  frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lastUsedTick: 10, mruOrder: 0),
+            .init(key: termKey, cgWindowID: 202, isEdge: false, title: "zsh",
+                  frame: CGRect(x: 50, y: 50, width: 900, height: 600), lastUsedTick: 9, mruOrder: 1),
+        ])
+        expect(labels(fallbackEntries) == ["EdgeWindow", "Terminal"], "未拿到 Edge 快照时无缝退回单窗口模式")
+
+        // 2. 依次访问 t3 -> t2 -> Terminal -> t1：最多出现 3 个最近 Edge 标签，且 Terminal 保持在第 2 位
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 3, tabs: fiveTabs)], edgeIsFrontmost: true, allocateTick: nextTick) // t3 = 11
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 2, tabs: fiveTabs)], edgeIsFrontmost: true, allocateTick: nextTick) // t2 = 12
+        let termTick = nextTick() // Terminal = 13
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 1, tabs: fiveTabs)], edgeIsFrontmost: true, allocateTick: nextTick) // t1 = 14
+        let edgeWinTick = nextTick() // Edge window = 15
+
+        let interleaved = edgeTracker.merge(hosts: [
+            .init(key: edgeKey1, cgWindowID: 101, isEdge: true, title: "文档 - Microsoft Edge",
+                  frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lastUsedTick: edgeWinTick, mruOrder: 0),
+            .init(key: termKey, cgWindowID: 202, isEdge: false, title: "zsh",
+                  frame: CGRect(x: 50, y: 50, width: 900, height: 600), lastUsedTick: termTick, mruOrder: 1),
+        ])
+        expect(labels(interleaved) == ["t1*", "Terminal", "t2", "t3"],
+               "跨应用与最近 3 个 Edge 标签按真实访问顺序混排且不重复占坑，实际 \(labels(interleaved))")
+
+        // 3. 在 Edge 内连续切标签 t3 -> t2 -> t1：3 个标签排在最前，快速 Option+Tab 直接在标签间切换
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 3, tabs: fiveTabs)], edgeIsFrontmost: true, allocateTick: nextTick)
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 2, tabs: fiveTabs)], edgeIsFrontmost: true, allocateTick: nextTick)
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 1, tabs: fiveTabs)], edgeIsFrontmost: true, allocateTick: nextTick)
+        let edgeLatestTick = nextTick()
+        let inEdgeOrder = edgeTracker.merge(hosts: [
+            .init(key: edgeKey1, cgWindowID: 101, isEdge: true, title: "文档 - Microsoft Edge",
+                  frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lastUsedTick: edgeLatestTick, mruOrder: 0),
+            .init(key: termKey, cgWindowID: 202, isEdge: false, title: "zsh",
+                  frame: CGRect(x: 50, y: 50, width: 900, height: 600), lastUsedTick: termTick, mruOrder: 1),
+        ])
+        expect(labels(inEdgeOrder) == ["t1*", "t2", "t3", "Terminal"],
+               "Edge 内连续切换 3 个标签后按最近顺序排列并封顶 3 个，实际 \(labels(inEdgeOrder))")
+
+        // 4. 切换器确认选中后台标签 t2 时立即乐观更新位次，且后续同标签回声快照不打乱顺序
+        let targetT2 = EdgeTabTracker.TabTarget(aeWindowID: "w1", tabID: "t2", tabIndex: 2,
+                                                title: "搜索", isActiveInWindow: false)
+        edgeTracker.noteTabSelected(targetT2, tick: nextTick())
+        let afterFocusTick = nextTick()
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 2, tabs: fiveTabs)], edgeIsFrontmost: true, allocateTick: nextTick)
+        let afterSelect = edgeTracker.merge(hosts: [
+            .init(key: edgeKey1, cgWindowID: 101, isEdge: true, title: "搜索 - Microsoft Edge",
+                  frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lastUsedTick: afterFocusTick, mruOrder: 0),
+            .init(key: termKey, cgWindowID: 202, isEdge: false, title: "zsh",
+                  frame: CGRect(x: 50, y: 50, width: 900, height: 600), lastUsedTick: termTick, mruOrder: 1),
+        ])
+        expect(labels(afterSelect) == ["t2*", "t1", "t3", "Terminal"],
+               "通过切换器切到后台标签后立即与原激活标签互换前两位，实际 \(labels(afterSelect))")
+
+        // 5. 关闭标签 t1 后立即从切换列表剔除
+        let afterCloseTabs = [("t2", "搜索"), ("t3", "仓库"), ("t4", "邮件"), ("t5", "日志")]
+        _ = edgeTracker.applySnapshot([makeEdgeWin(active: 1, tabs: afterCloseTabs)], edgeIsFrontmost: true, allocateTick: nextTick)
+        let afterClose = edgeTracker.merge(hosts: [
+            .init(key: edgeKey1, cgWindowID: 101, isEdge: true, title: "搜索 - Microsoft Edge",
+                  frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lastUsedTick: afterFocusTick, mruOrder: 0),
+            .init(key: termKey, cgWindowID: 202, isEdge: false, title: "zsh",
+                  frame: CGRect(x: 50, y: 50, width: 900, height: 600), lastUsedTick: termTick, mruOrder: 1),
+        ])
+        expect(!labels(afterClose).contains("t1") && labels(afterClose).count == 4,
+               "已关闭标签从历史与候选列表中清理，实际 \(labels(afterClose))")
+
+        // 6. 多 Edge 窗口配对：两个独立 Edge 窗口各自保留激活标签，总 Edge 卡片仍封顶 3 张
+        let frame1 = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let frame2 = CGRect(x: 400, y: 120, width: 1000, height: 700)
+        _ = edgeTracker.applySnapshot([
+            makeEdgeWin("w1", frame: frame1, active: 1, tabs: afterCloseTabs),
+            makeEdgeWin("w2", frame: frame2, active: 1, tabs: [("w2t1", "副窗首页"), ("w2t2", "副窗次页")])
+        ], edgeIsFrontmost: true, allocateTick: nextTick)
+        let multiWin = edgeTracker.merge(hosts: [
+            .init(key: edgeKey1, cgWindowID: 101, isEdge: true, title: "搜索 - Microsoft Edge",
+                  frame: frame1, lastUsedTick: nextTick(), mruOrder: 0),
+            .init(key: edgeKey2, cgWindowID: 102, isEdge: true, title: "副窗首页 - Microsoft Edge",
+                  frame: frame2, lastUsedTick: termTick - 1, mruOrder: 2),
+            .init(key: termKey, cgWindowID: 202, isEdge: false, title: "zsh",
+                  frame: CGRect(x: 50, y: 50, width: 900, height: 600), lastUsedTick: termTick, mruOrder: 1),
+        ])
+        let edgeCardsInMulti = multiWin.filter { if case .edgeTab = $0 { return true } else { return false } }
+        expect(edgeCardsInMulti.count == 3 && labels(multiWin).contains("w2t1*"),
+               "多个 Edge 窗口按几何与标题配对，保留各窗激活标签且总数封顶 3，实际 \(labels(multiWin))")
 
         print("")
         print(failed == 0 ? "✅ MRU 不变量全部通过" : "❌ \(failed) 项断言失败")

@@ -98,6 +98,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dock.state = DockClickMinimizer.isEnabled ? .on : .off
         menu.addItem(dock)
 
+        let dockHover = NSMenuItem(title: "悬停 Dock 图标预览窗口", action: #selector(toggleDockHoverPreview), keyEquivalent: "")
+        dockHover.target = self
+        dockHover.state = DockHoverPreviewController.isEnabled ? .on : .off
+        menu.addItem(dockHover)
+
+        let edgeTabs = NSMenuItem(title: "集成 Edge 最近 3 个标签页", action: #selector(toggleEdgeTabs), keyEquivalent: "")
+        edgeTabs.target = self
+        edgeTabs.state = EdgeTabStore.isEnabled ? .on : .off
+        menu.addItem(edgeTabs)
+
         let perm = NSMenuItem(title: "权限设置…", action: #selector(showOnboarding), keyEquivalent: "")
         perm.target = self
         menu.addItem(perm)
@@ -132,6 +142,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleDockMinimize(_ sender: NSMenuItem) {
         DockClickMinimizer.isEnabled.toggle()
         sender.state = DockClickMinimizer.isEnabled ? .on : .off
+    }
+
+    @objc private func toggleDockHoverPreview(_ sender: NSMenuItem) {
+        DockHoverPreviewController.isEnabled.toggle()
+        sender.state = DockHoverPreviewController.isEnabled ? .on : .off
+    }
+
+    @objc private func toggleEdgeTabs(_ sender: NSMenuItem) {
+        EdgeTabStore.isEnabled.toggle()
+        sender.state = EdgeTabStore.isEnabled ? .on : .off
     }
 
     @objc private func showOnboarding() { OnboardingWindowController.shared.show() }

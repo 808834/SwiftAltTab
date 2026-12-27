@@ -8,6 +8,7 @@ import Carbon.HIToolbox
 /// （那部分交给 `ModifierWatchdog` 的免权限轮询兜底）。
 final class CarbonHotkeyEngine: HotkeyEngine {
     var onEvent: ((HotkeyEvent) -> Void)?
+    var onUserKeyActivity: (() -> Void)?
     var isPanelVisible: () -> Bool = { false }
     var bindings: [HotkeyAction: HotkeyBinding] = HotkeyBinding.defaults
 

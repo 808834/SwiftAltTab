@@ -131,6 +131,7 @@ final class SwitcherController: NSObject {
 
     private let input = InputCoordinator()
     private let watchdog = ModifierWatchdog()
+    private let dockPreview = DockHoverPreviewController()
     private let session = SwitcherSession.shared
 
     private var presentation = Presentation()
@@ -150,8 +151,12 @@ final class SwitcherController: NSObject {
     func start() {
         input.isPanelVisible = { [weak self] in self?.presentation.isActive ?? false }
         input.onEvent = { [weak self] event in self?.handle(event) }
+        input.onUserKeyActivity = { [weak self] in self?.dockPreview.dismissIfActive() }
         input.onModeChange = { [weak self] _ in self?.cancel() }
         input.start()
+
+        dockPreview.isSuppressedBySwitcher = { [weak self] in self?.presentation.isActive ?? false }
+        dockPreview.start()
 
         watchdog.onReleased = { [weak self] in self?.confirm() }
 
@@ -293,6 +298,7 @@ final class SwitcherController: NSObject {
     // MARK: - 呼出
 
     private func show(forward: Bool, hold: CGEventFlags) {
+        dockPreview.dismissIfActive()
         let start = session.begin()
         guard case let .ready(windows) = start else {
             // 权限还没到位，引导用户
@@ -365,17 +371,10 @@ final class SwitcherController: NSObject {
         let innerHeight = gridViewportHeight + 10 + hintHeight
             + (notice != nil ? 6 + noticeHeight : 0)
 
-        let root = NSVisualEffectView(frame: NSRect(x: 0, y: 0,
-                                                    width: innerWidth + pad * 2,
-                                                    height: innerHeight + pad * 2))
-        root.material = .popover
-        root.blendingMode = .behindWindow
-        root.state = .active
-        root.wantsLayer = true
-        root.layer?.cornerRadius = 20
-        root.layer?.masksToBounds = true
-        root.layer?.borderWidth = 1
-        root.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        let root = RoundedVisualEffectView(frame: NSRect(x: 0, y: 0,
+                                                         width: innerWidth + pad * 2,
+                                                         height: innerHeight + pad * 2),
+                                           cornerRadius: 20)
 
         // 自下而上：提示 → 权限横幅 → 网格
         var y = pad

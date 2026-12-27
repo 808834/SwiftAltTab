@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>SwiftAltTab 需要访问 Microsoft Edge 以读取并切换到最近使用的浏览器标签页。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

@@ -17,6 +17,13 @@ final class WindowStore {
     /// 所有“把某窗口视为刚被使用”的异步来源共用一个代次。晚到的 app 激活枚举只能更新
     /// 窗口属性，不能在较新的 focus / AX 事件之后再重排 MRU。
     private var mruEventGeneration: UInt64 = 0
+    /// 窗口与浏览器标签页共享的单调使用时钟（主线程限定）。
+    private var usageClock: UInt64 = 0
+
+    func nextUsageTick() -> UInt64 {
+        usageClock &+= 1
+        return usageClock
+    }
 
     /// 面板显示期间冻结排序。否则自身的切换动作会实时重排列表，导致光标跳动。
     private var freezeOrdering = false
@@ -84,6 +91,8 @@ final class WindowStore {
                 self.refreshDisplayStates(space.result)
                 // bootstrap 完成后才开始订阅，避免枚举期间到达的事件打乱初始顺序
                 for record in self.apps.values { record.ensureObserving() }
+                EdgeTabStore.shared.start()
+                ThumbnailStore.shared.prewarmMissing(self.mru.compactMap(\.cgWindowID))
                 Log.write("窗口模型就绪，\(self.apps.count) 个应用 / \(self.mru.count) 个窗口")
                 self.onChange?()
             }
@@ -99,6 +108,9 @@ final class WindowStore {
         reducer.sortMRU { window, index in
             MRUStore.bootstrapRank(for: window, ranks: ranks,
                                    zOrder: probe.zOrder, fallbackIndex: index)
+        }
+        for window in reducer.mru.reversed() {
+            window.lastUsedTick = nextUsageTick()
         }
 
         // 无论历史顺序如何，当前前台窗口一定是「最近使用」的那个
@@ -145,12 +157,14 @@ final class WindowStore {
 
     private func unregisterApp(pid: pid_t) {
         guard let record = apps.removeValue(forKey: pid) else { return }
+        let bundleID = record.runningApp.bundleIdentifier
         reducer.removeAll(pid: pid)
         record.stopObserving()
         // 先从 mru 摘掉，再让 AppRecord 释放
         for window in record.allWindows() {
             ThumbnailStore.shared.invalidate(window.cgWindowID)
         }
+        EdgeTabStore.shared.handleAppTerminated(bundleIdentifier: bundleID)
         onChange?()
     }
 
@@ -174,6 +188,9 @@ final class WindowStore {
             guard let record = self?.registerApp(app) else { return }
             record.ensureObserving()
             self?.reconcile(record)
+            if EdgeTabStore.isEdge(app) {
+                EdgeTabStore.shared.scheduleSync(delay: .milliseconds(80))
+            }
         }
 
         center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
@@ -202,6 +219,7 @@ final class WindowStore {
         guard pid != myPID else { return }   // 忽略自己，面板不该污染 MRU
         guard let record = registerApp(app) else { return }
         record.ensureObserving()
+        EdgeTabStore.shared.handleAppActivated(app)
         // 当切换器正把最新目标放前面时，其他 app 的激活通常只是较早 intent 的晚到回声。
         // 仍做对账以保持模型完整，但不能让它获得重排 MRU 的资格。
         let mruGeneration = focusCoordinator.permitsObservedFocus(pid: pid) ? beginMRUEvent() : nil
@@ -312,11 +330,15 @@ final class WindowStore {
                 guard let window = self.mergeSnapshots([snapshot], into: record,
                                                        isFullEnumeration: false).first else { return }
                 self.insertIfNeeded(window)
+                ThumbnailStore.shared.prewarm(window.cgWindowID)
                 let allowsTouch = mruGeneration.map { self.isCurrentMRUEvent($0) } ?? true
                 if thenTouch && allowsTouch {
                     self.touch(window)
                 } else {
                     self.onChange?()
+                }
+                if EdgeTabStore.isEdge(record.runningApp) {
+                    EdgeTabStore.shared.scheduleSync(delay: .milliseconds(40))
                 }
             }
         }
@@ -337,10 +359,17 @@ final class WindowStore {
     private func evict(_ window: AXWindow) {
         _ = reducer.evict(window)   // 误删时凭墓碑恢复原位
         ThumbnailStore.shared.invalidate(window.cgWindowID)
+        if EdgeTabStore.isEdge(window.runningApp) {
+            EdgeTabStore.shared.scheduleSync(delay: .milliseconds(40))
+        }
         onChange?()
     }
 
     private func refreshTitle(_ element: AXUIElement, in record: AppRecord) {
+        if EdgeTabStore.isEdge(record.runningApp) {
+            // Edge 切换标签页会立刻触发窗口标题通知；即便两个标签同名也顺手同步一次激活标签。
+            EdgeTabStore.shared.scheduleSync(delay: .milliseconds(20))
+        }
         guard let window = record.window(for: element) else { return }
         AXWorker.shared.queue.async {
             let title = element.stringAttribute(kAXTitleAttribute) ?? ""
@@ -360,6 +389,7 @@ final class WindowStore {
     func touch(_ window: AXWindow) {
         logRestoration(reducer.touch(window, freezeOrdering: freezeOrdering), for: window)
         guard !freezeOrdering else { return }
+        window.lastUsedTick = nextUsageTick()
         schedulePersist()
         onChange?()
     }
@@ -394,6 +424,9 @@ final class WindowStore {
     private func logRestoration(_ insertion: WindowReducer.Insertion, for window: AXWindow) {
         switch insertion {
         case .restored(let index):
+            if window.lastUsedTick == 0, index + 1 < mru.count {
+                window.lastUsedTick = mru[index + 1].lastUsedTick
+            }
             Log.write("窗口 \(window.appName) — \(window.displayTitle) 重新出现，恢复 MRU 位次 \(index)")
         case .alreadyPresent, .appended:
             break
@@ -594,6 +627,68 @@ final class WindowStore {
         return deduplicated(mru)
     }
 
+    /// 返回指定 Dock 应用图标名下当前打开的全部窗口（按窗口号升序稳定并列，避免每次点击切换后左右位置跳动）。
+    /// 主线程调用；只读内存模型与 Space 缓存，不阻塞主线程。
+    func windowsForDockPreview(icon: DockIconIdentity,
+                               triggerSpaceRefresh: Bool) -> (windows: [AXWindow], activeWindowID: CGWindowID?) {
+        guard started else { return ([], nil) }
+        let cachedSpace = SpaceProbe.cached()
+        for window in mru {
+            window.isOnCurrentSpace = window.cgWindowID.map { cachedSpace.onScreenIDs.contains($0) } ?? true
+        }
+        if triggerSpaceRefresh {
+            SpaceProbe.refresh { [weak self] snapshot in self?.refreshDisplayStates(snapshot.result) }
+        }
+
+        let descriptors = apps.values.map { record -> DockAppMatcher.AppDescriptor in
+            let app = record.runningApp
+            let url = app.bundleURL
+            return DockAppMatcher.AppDescriptor(
+                pid: record.pid,
+                standardizedPath: url?.standardizedFileURL.path,
+                resolvedPath: url?.resolvingSymlinksInPath().standardizedFileURL.path,
+                bundleIdentifier: app.bundleIdentifier,
+                localizedName: app.localizedName
+            )
+        }
+
+        let matchedPIDs = Set(DockAppMatcher.matchingPIDs(for: icon, in: descriptors))
+        guard !matchedPIDs.isEmpty else { return ([], nil) }
+
+        let appWindowsInMRU = deduplicated(mru).filter { matchedPIDs.contains($0.pid) }
+        guard !appWindowsInMRU.isEmpty else { return ([], nil) }
+
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let activeWindowID: CGWindowID?
+        if let frontPID, matchedPIDs.contains(frontPID) {
+            activeWindowID = appWindowsInMRU.first {
+                $0.pid == frontPID && !$0.isMinimized && !$0.runningApp.isHidden && $0.isOnCurrentSpace
+            }?.cgWindowID
+        } else {
+            activeWindowID = nil
+        }
+
+        // Windows 任务栏多窗口并列保持稳定的创建顺序（WindowServer 的 CGWindowID 单调递增）；
+        // 缺少 CGWindowID 的极少数窗口保持原有相对次序排在末尾。
+        let ordered = appWindowsInMRU.enumerated().sorted { lhs, rhs in
+            if lhs.element.pid != rhs.element.pid {
+                return lhs.element.pid < rhs.element.pid
+            }
+            switch (lhs.element.cgWindowID, rhs.element.cgWindowID) {
+            case let (l?, r?):
+                return l != r ? (l < r) : (lhs.offset < rhs.offset)
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.offset < rhs.offset
+            }
+        }.map(\.element)
+
+        return (ordered, activeWindowID)
+    }
+
     /// 兜底去重：同一个 CGWindowID 只保留 MRU 里最靠前的那一条。
     ///
     /// 正常情况下不该出现重复——窗口身份是 AXUIElement，一个窗口只会有一个 AXWindow。
@@ -645,6 +740,19 @@ final class WindowStore {
                                 i, state as NSString, w.pid,
                                 (w.cgWindowID.map(String.init) ?? "—") as NSString,
                                 w.appName, w.displayTitle))
+        }
+        let expanded = EdgeTabStore.shared.expandForSwitcher(windows: deduplicated(mru))
+        if expanded.contains(where: { if case .edgeTab = $0 { return true } else { return false } }) {
+            lines.append("\n=== 面板展开顺序（含 Edge 最近标签页）===")
+            for (i, item) in expanded.enumerated() {
+                switch item {
+                case .window(let w):
+                    lines.append(String(format: "%2d  [窗口]     %@ — %@", i, w.appName, w.displayTitle))
+                case .edgeTab(let tab):
+                    let tag = tab.target.isActiveInWindow ? "[激活Tab]" : "[后台Tab]"
+                    lines.append(String(format: "%2d  %-10@ %@ — %@", i, tag as NSString, tab.window.appName, tab.target.title))
+                }
+            }
         }
         lines.append("前台应用：\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?")")
         return lines.joined(separator: "\n")

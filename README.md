@@ -8,7 +8,9 @@
 
 - **按窗口 MRU 排序与快切零闪烁**：默认选中第 2 项（上一个窗口），快速敲击 `Option+Tab` 并松开（`120 ms` 内）直接切换窗口而不渲染面板，彻底消除闪屏；按住超过 `120 ms` 或继续按第 2 下 `Tab` / 导航键时立即弹出面板。顺序通过 `AXObserver` 增量维护并持久化到 `UserDefaults`，重启后保持。
 - **跨空间与全状态覆盖**：覆盖当前空间、其他桌面空间、最小化、已隐藏应用与全屏空间窗口（各有角标区分）；确认后自动恢复最小化、自动切换到目标空间，且**只抬起目标窗口**而非该应用的全部窗口。
+- **集成 MS Edge 最近 3 个标签页**（默认开启，可在菜单栏按用户切换）：仿 Windows 11 原生 `Alt+Tab` 体验，将 Microsoft Edge（`com.microsoft.edgemac`）最近访问的最多 3 个网页标签页按全局访问时间混排进切换列表，单窗口内也可直接用 `Option+Tab` 往返切标签，且为每个最近访问过的标签独立保留网页预览缩略图（未授权自动化或关闭开关时自动退回单窗口模式）。
 - **再次点击 Dock 图标最小化**（默认开启，可在菜单栏按用户切换）：普通左键点击前台应用的 Dock 图标，仅最小化当前桌面上的焦点普通窗口；若首次点击正在激活应用或恢复窗口，动画期内（`1.2 s` 内）再次点击同一图标会记住意图并在窗口可操作时立即最小化（中途切应用、按键或再次点击即取消）。启动、恢复、全屏窗口、右键、长按、拖动及带修饰键点击均保留系统原行为。
+- **悬停 Dock 图标预览窗口**（默认开启，可在菜单栏按用户切换）：仿 Windows 任务栏体验，鼠标悬停在 Dock 应用图标上时，在图标上方（或左/右侧）将应用打开的所有窗口水平并列预览；窗口较多时自动等比缩放保持单行并列，支持单击卡片直接切换到目标窗口（自动恢复最小化、跨空间定位并仅抬起该窗），悬停卡片右上角亦可一键关闭单窗。
 - **可靠热键与无感降级**：主路径用 `CGEventTap` 拦截 `Option+Tab` 并检测松开 `Option`；缺少辅助功能权限时自动降级为 Carbon 热键 + `ModifierWatchdog` 免权限轮询，授权后 2 秒内自动热升级，无需重启。
 - **平铺预览面板**：毛玻璃圆角卡片 + 窗口缩略图预览，最多平铺 4 行，超出滚动；支持 `Tab` / `Shift+Tab`、`←` `→`、`↑` `↓`（跨行）、`1-9`/`0` 直达、`Return` 确认、`Esc` 取消。
 - **多用户开箱即用**：无 Dock 图标（菜单栏驻留），安装到 `/Applications` 后支持按用户独立开启开机自启，且本机其他用户共享系统级 TCC 授权，无需重复授权。
@@ -64,6 +66,7 @@ TCC 按代码签名的「指定要求（designated requirement）」识别应用
 |---|---|---|---|
 | **辅助功能** | **硬性必需** | 枚举/操控 AX 窗口、读取标题、全局捕获 `Option+Tab`、识别 Dock 图标 | 授权后 **2 秒内热生效，无需重启**；缺失时菜单栏图标变橙色并弹出引导窗 |
 | **屏幕录制** | 可选 | 抓取窗口预览缩略图（缺失时退回应用图标占位） | 系统限制：**授权后必须重启进程才生效**；必须经 LaunchServices（`open`）启动才拿得到权限，终端直接运行二进制因责任进程归属终端而无权限 |
+| **自动化（Edge）** | 可选 | 读取与切换 MS Edge 最近 3 个标签页（Apple Events） | 首次检测到 Edge 运行时由系统弹窗询问一次；拒绝或关闭菜单开关时自动退回单窗口模式（`tccutil reset AppleEvents com.junru.SwiftAltTab` 可重置） |
 
 - **机器级共享**：辅助功能与屏幕录制存储在系统级 `/Library/Application Support/com.apple.TCC/TCC.db`，`access` 表主键不含用户维度且只认 `identifier + certificate leaf`。安装到 `/Applications` 后本机其他用户无需重复授权；反之，**一旦丢失原证书或回退 `ad-hoc`，本机所有用户会同时失去权限**。
 - **重置与核对**：
@@ -146,8 +149,8 @@ CGEventTap / Carbon ─→ HotkeyEvent ─→ SwitcherController（面板状态�
                                       AXWorker（AXObserver 专用 RunLoop 线程 + 并发枚举超时队列）
 ```
 
-- **输入与会话隔离**（`HotkeyEngine.swift`, `InputCoordinator.swift`, `EventTapHotkeyEngine.swift`, `HotkeyManager.swift`, `ModifierWatchdog.swift`, `DockClickMinimizer.swift`, `ActiveConsoleSession.swift`）：`InputCoordinator` 负责主路径（`EventTapHotkeyEngine`）与降级路径（`CarbonHotkeyEngine`）切换及热升级，向上统一输出 `HotkeyEvent`。`DockClickMinimizer` 用只读全局鼠标监听实现 Dock 再次点击及动画期连续点击最小化。`ActiveConsoleSession` 确保快速用户切换下只有当前活跃控制台会话响应输入。
-- **窗口模型与焦点编排**（`WindowStore.swift`, `WindowReducer.swift`, `FocusCoordinator.swift`, `AppRecord.swift`, `AXWindow.swift`, `AXPrivate.swift`, `AXWorker.swift`, `SpaceProbe.swift`, `MRUStore.swift`）：`SpaceProbe` 在后台队列合并采集 `.optionOnScreenOnly`（可见性与 z-order）及 `.optionAll` + `CGSCopySpacesForWindows`（跨空间存活三态），同时提供 `onScreenBlocking()` 供 Dock 点击后台直读当前屏幕而不阻塞在对账队列之后。`AppRecord` 负责单应用枚举、远程 token 补发现与 `CGWindowID`/结构签名别名归并。`FocusCoordinator` 串行化激活意图并屏蔽旧意图的晚到回声通知。
+- **输入与会话隔离**（`HotkeyEngine.swift`, `InputCoordinator.swift`, `EventTapHotkeyEngine.swift`, `HotkeyManager.swift`, `ModifierWatchdog.swift`, `DockClickMinimizer.swift`, `DockHoverPreview.swift`, `ActiveConsoleSession.swift`）：`InputCoordinator` 负责主路径（`EventTapHotkeyEngine`）与降级路径（`CarbonHotkeyEngine`）切换及热升级，向上统一输出 `HotkeyEvent`。`DockClickMinimizer` 与 `DockHoverPreview` 用只读全局鼠标监听分别实现 Dock 再次点击最小化及仿 Windows 多窗口水平并列悬停预览。`ActiveConsoleSession` 确保快速用户切换下只有当前活跃控制台会话响应输入。
+- **窗口模型与焦点编排**（`WindowStore.swift`, `WindowReducer.swift`, `FocusCoordinator.swift`, `EdgeTabStore.swift`, `AppRecord.swift`, `AXWindow.swift`, `AXPrivate.swift`, `AXWorker.swift`, `SpaceProbe.swift`, `MRUStore.swift`）：`SpaceProbe` 在后台队列合并采集 `.optionOnScreenOnly`（可见性与 z-order）及 `.optionAll` + `CGSCopySpacesForWindows`（跨空间存活三态），同时提供 `onScreenBlocking()` 供 Dock 点击后台直读当前屏幕而不阻塞在对账队列之后。`AppRecord` 负责单应用枚举、远程 token 补发现与 `CGWindowID`/结构签名别名归并。`EdgeTabStore` 在独立常驻 OSA 线程上事件驱动同步 MS Edge 标签快照，与物理窗口按全局 `usageClock` 混排最近 3 个标签页。`FocusCoordinator` 串行化激活意图并屏蔽旧意图的晚到回声通知。
 - **面板 UI 与缩略图**（`SwitcherSession.swift`, `SwitcherController.swift`, `SwitcherUI.swift`, `WindowThumbnail.swift`, `CGSPrivate.swift`）：`SwitcherSession` 在呼出瞬间冻结 `[Card]` 展示数据，UI 层不持有可变 `AXWindow`；`WindowThumbnail` 提供线程安全的 TTL + LRU 缩略图缓存与后台预热。
 - **生命周期与辅助脚本**（`main.swift`, `AppDelegate.swift`, `Permissions.swift`, `OnboardingWindow.swift`, `LaunchAtLogin.swift`, `Diagnostics.swift`, `Log.swift`；以及 `build.sh` 与 `Tools/` 下的 `install.sh`、`run_dev.sh`、`sign_like_installed.sh`、`make_cert.sh`、`export_cert.sh`、`import_cert.sh`、`make_icon.sh`、`make_icon.swift`）：修改 `Tools/make_icon.swift` 后执行 `bash Tools/make_icon.sh` 可重新生成 `Resources/AppIcon.icns`。
 

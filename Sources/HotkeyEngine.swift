@@ -73,6 +73,7 @@ struct HotkeyBinding {
 /// 输入引擎抽象：CGEventTap 主路径 / Carbon 降级路径
 protocol HotkeyEngine: AnyObject {
     var onEvent: ((HotkeyEvent) -> Void)? { get set }
+    var onUserKeyActivity: (() -> Void)? { get set }
     var isPanelVisible: () -> Bool { get set }
     var bindings: [HotkeyAction: HotkeyBinding] { get set }
 

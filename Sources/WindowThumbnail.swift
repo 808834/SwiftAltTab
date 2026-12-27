@@ -13,11 +13,14 @@ final class ThumbnailStore {
         let capturedAt: Date
     }
 
-    /// 所有对 cache / order 的访问都必须持有 lock —— 读发生在调用线程，写发生在后台队列
+    /// 所有对 cache / order / tabCache / tabOrder 的访问都必须持有 lock —— 读发生在调用线程，写发生在后台队列
     private var cache: [CGWindowID: Entry] = [:]
     private var order: [CGWindowID] = []          // 尾部最新
+    private var tabCache: [String: Entry] = [:]
+    private var tabOrder: [String] = []           // 尾部最新
     private let lock = NSLock()
     private let capacity = 160
+    private let tabCapacity = 24
     /// 超过这个时间的缓存图仍会**立即返回**（避免灰屏），同时在后台重抓一张淡入替换。
     /// 取 5 秒是折中：可见窗口的内容会变，太长会看到过期画面；
     /// 太短则每次呼出面板都要重抓全部窗口。
@@ -31,12 +34,14 @@ final class ThumbnailStore {
 
     /// 请求缩略图。若有缓存则**同步立即回调**（哪怕图有点旧），过期的再在后台刷新一张。
     func thumbnail(for windowID: CGWindowID?,
+                   maxAge: TimeInterval? = nil,
                    _ completion: @escaping (CGWindowID?, NSImage?) -> Void) {
         guard let windowID else { completion(nil, nil); return }
+        let ttl = maxAge ?? refreshTTL
 
         if let entry = read(windowID) {
             completion(windowID, entry.image)
-            guard Date().timeIntervalSince(entry.capturedAt) > refreshTTL else { return }
+            guard Date().timeIntervalSince(entry.capturedAt) > ttl else { return }
             capture(windowID) { image in
                 guard let image else { return }
                 completion(windowID, image)
@@ -50,6 +55,67 @@ final class ThumbnailStore {
     func cachedImage(for windowID: CGWindowID?) -> NSImage? {
         guard let windowID else { return nil }
         return read(windowID)?.image
+    }
+
+    /// 请求浏览器当前激活标签的缩略图：抓宿主窗口画面，并同时归档到该标签的独立缓存槽位。
+    func activeTabThumbnail(windowID: CGWindowID?, tabKey: String,
+                            _ completion: @escaping (NSImage?) -> Void) {
+        guard let windowID else {
+            completion(cachedTabImage(for: tabKey))
+            return
+        }
+        thumbnail(for: windowID) { [weak self] _, image in
+            if let image {
+                self?.writeTab(image, for: tabKey)
+                completion(image)
+            } else {
+                completion(self?.cachedTabImage(for: tabKey))
+            }
+        }
+    }
+
+    /// 读取浏览器后台标签的最近一次可见快照（不抓宿主窗口，防止被当前激活标签画面污染）。
+    func cachedTabImage(for tabKey: String) -> NSImage? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = tabCache[tabKey] else { return nil }
+        tabOrder.removeAll { $0 == tabKey }
+        tabOrder.append(tabKey)
+        return entry.image
+    }
+
+    /// 在确认某个浏览器标签正处于前台可见状态时，主动抓一张宿主窗口画面存入该标签名下。
+    func captureTabSnapshot(windowID: CGWindowID?, forTabKey tabKey: String) {
+        guard let windowID else { return }
+        queue.async { [weak self] in
+            guard let image = Self.captureBlocking(windowID) else { return }
+            self?.write(image, for: windowID)
+            self?.writeTab(image, for: tabKey)
+        }
+    }
+
+    /// 切换离开当前激活标签前，把宿主窗口已有的缓存帧归档到该标签，避免未采样就被新标签覆盖。
+    func preserveCurrentWindowImage(windowID: CGWindowID?, forTabKey tabKey: String) {
+        guard let windowID else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard let winEntry = cache[windowID] else { return }
+        if let existing = tabCache[tabKey], existing.capturedAt >= winEntry.capturedAt {
+            return
+        }
+        tabCache[tabKey] = winEntry
+        tabOrder.removeAll { $0 == tabKey }
+        tabOrder.append(tabKey)
+    }
+
+    func pruneTabThumbnails(keeping validKeys: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        tabCache = tabCache.filter { validKeys.contains($0.key) }
+        tabOrder.removeAll { !validKeys.contains($0) }
+    }
+
+    func clearTabThumbnails() {
+        lock.lock(); defer { lock.unlock() }
+        tabCache.removeAll()
+        tabOrder.removeAll()
     }
 
     // MARK: - 抓取
@@ -68,6 +134,20 @@ final class ThumbnailStore {
         queue.async { [weak self] in
             guard let image = Self.captureBlocking(windowID) else { return }
             self?.write(image, for: windowID)
+        }
+    }
+
+    /// 批量后台预热当前已有窗口的缩略图（仅补齐尚未缓存的窗口，避免首次悬停 Dock 时出现占位图标闪变）。
+    func prewarmMissing(_ windowIDs: [CGWindowID]) {
+        guard !windowIDs.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            for wid in windowIDs {
+                if self.read(wid) != nil { continue }
+                if let image = Self.captureBlocking(wid) {
+                    self.write(image, for: wid)
+                }
+            }
         }
     }
 
@@ -103,6 +183,8 @@ final class ThumbnailStore {
         lock.lock(); defer { lock.unlock() }
         cache.removeAll()
         order.removeAll()
+        tabCache.removeAll()
+        tabOrder.removeAll()
     }
 
     var cacheCount: Int {
@@ -128,6 +210,17 @@ final class ThumbnailStore {
         while order.count > capacity, let victim = order.first {
             order.removeFirst()
             cache.removeValue(forKey: victim)
+        }
+    }
+
+    private func writeTab(_ image: NSImage, for tabKey: String) {
+        lock.lock(); defer { lock.unlock() }
+        tabCache[tabKey] = Entry(image: image, capturedAt: Date())
+        tabOrder.removeAll { $0 == tabKey }
+        tabOrder.append(tabKey)
+        while tabOrder.count > tabCapacity, let victim = tabOrder.first {
+            tabOrder.removeFirst()
+            tabCache.removeValue(forKey: victim)
         }
     }
 }

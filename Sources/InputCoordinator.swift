@@ -19,6 +19,7 @@ final class InputCoordinator {
     private var upgradeTimer: Timer?
 
     var onEvent: ((HotkeyEvent) -> Void)?
+    var onUserKeyActivity: (() -> Void)?
     var isPanelVisible: () -> Bool = { false }
     /// 模式变化时通知外部（面板要据此决定是否 makeKey）
     var onModeChange: ((Mode) -> Void)?
@@ -64,6 +65,7 @@ final class InputCoordinator {
         engine.bindings = HotkeyBinding.defaults
         engine.isPanelVisible = { [weak self] in self?.isPanelVisible() ?? false }
         engine.onEvent = { [weak self] event in self?.onEvent?(event) }
+        engine.onUserKeyActivity = { [weak self] in self?.onUserKeyActivity?() }
     }
 
     /// 降级模式下每 2 秒探一次权限，用户在系统设置里一勾就自动升级到 tap，无需重启

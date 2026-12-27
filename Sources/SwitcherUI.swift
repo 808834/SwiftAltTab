@@ -11,6 +11,97 @@ final class SwitcherPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// 真圆角毛玻璃容器：通过九宫格 `maskImage` 将 WindowServer 的 `.behindWindow` 背景模糊层与窗口阴影一并裁切为圆角，
+/// 彻底消除无边框面板在亮色背景上露出的四个直角三角形白边，并用零 CPU 位图开销的 GPU 图层绘制 1pt 圆角描边。
+class RoundedVisualEffectView: NSVisualEffectView {
+    private final class BorderOverlayView: NSView {
+        let cornerRadius: CGFloat
+
+        init(frame: NSRect, cornerRadius: CGFloat) {
+            self.cornerRadius = cornerRadius
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.cornerRadius = cornerRadius
+            layer?.borderWidth = 1.0
+            updateBorderColor()
+        }
+
+        required init?(coder: NSCoder) { fatalError("not supported") }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateBorderColor()
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            updateBorderColor()
+        }
+
+        private func updateBorderColor() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            var resolved: CGColor = NSColor.gray.withAlphaComponent(0.35).cgColor
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                resolved = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+            }
+            layer?.borderColor = resolved
+            CATransaction.commit()
+        }
+    }
+
+    let cornerRadius: CGFloat
+    private let borderOverlay: BorderOverlayView
+    private var reorderingBorder = false
+
+    init(frame frameRect: NSRect, cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+        self.borderOverlay = BorderOverlayView(frame: NSRect(origin: .zero, size: frameRect.size),
+                                               cornerRadius: cornerRadius)
+        super.init(frame: frameRect)
+        material = .popover
+        blendingMode = .behindWindow
+        state = .active
+        maskImage = Self.makeRoundedMaskImage(radius: cornerRadius)
+
+        borderOverlay.autoresizingMask = [.width, .height]
+        addSubview(borderOverlay)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        guard !reorderingBorder, subview !== borderOverlay, borderOverlay.superview === self else { return }
+        reorderingBorder = true
+        borderOverlay.removeFromSuperview()
+        addSubview(borderOverlay)
+        reorderingBorder = false
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        borderOverlay.frame = bounds
+        CATransaction.commit()
+    }
+
+    private static func makeRoundedMaskImage(radius: CGFloat) -> NSImage {
+        let side = radius * 2 + 2
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
+    }
+}
+
 // MARK: - 窗口卡片
 
 final class WindowCardView: NSView {
@@ -39,11 +130,24 @@ final class WindowCardView: NSView {
 
     /// 宽高比优先用已缓存缩略图的实际比例，其次用窗口 frame，最后兜底 16:10
     private var thumbAspect: CGFloat {
-        if let image = imageView.image, image.size.height > 0 {
+        let candidateImage = imageView.image ?? cachedThumbnailForSizing
+        if let image = candidateImage, image.size.height > 0 {
             return image.size.width / image.size.height
         }
         if entry.frame.height > 0 { return entry.frame.width / entry.frame.height }
         return 1.6
+    }
+
+    private var cachedThumbnailForSizing: NSImage? {
+        switch entry.thumbnailSource {
+        case .window(let wid):
+            return ThumbnailStore.shared.cachedImage(for: wid)
+        case .activeBrowserTab(let wid, let tabKey):
+            return ThumbnailStore.shared.cachedImage(for: wid)
+                ?? ThumbnailStore.shared.cachedTabImage(for: tabKey)
+        case .backgroundBrowserTab(let tabKey):
+            return ThumbnailStore.shared.cachedTabImage(for: tabKey)
+        }
     }
 
     private var thumbWidth: CGFloat {
@@ -90,14 +194,14 @@ final class WindowCardView: NSView {
         placeholderIcon.alphaValue = 0.55
         thumbClip.addSubview(placeholderIcon)
 
-        if let symbol = entry.displayState.badgeSymbol {
+        if let symbol = entry.badgeOverride?.symbol ?? entry.displayState.badgeSymbol {
             badgeView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             badgeView.contentTintColor = .white
             badgeView.wantsLayer = true
             badgeView.layer?.cornerRadius = 9
             badgeView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
             badgeView.layer?.masksToBounds = true
-            badgeView.toolTip = entry.displayState.badgeTooltip
+            badgeView.toolTip = entry.badgeOverride?.tooltip ?? entry.displayState.badgeTooltip
             thumbClip.addSubview(badgeView)
         }
 
@@ -164,11 +268,25 @@ final class WindowCardView: NSView {
     }
 
     private func loadThumbnail() {
-        let targetID = entry.windowID
-        ThumbnailStore.shared.thumbnail(for: targetID) { [weak self] windowID, image in
-            guard let self, windowID == targetID, let image else { return }
-            self.imageView.image = image
-            self.needsLayout = true
+        let source = entry.thumbnailSource
+        switch source {
+        case .window(let targetID):
+            ThumbnailStore.shared.thumbnail(for: targetID) { [weak self] _, image in
+                guard let self, self.entry.thumbnailSource == source, let image else { return }
+                self.imageView.image = image
+                self.needsLayout = true
+            }
+        case .activeBrowserTab(let windowID, let tabKey):
+            ThumbnailStore.shared.activeTabThumbnail(windowID: windowID, tabKey: tabKey) { [weak self] image in
+                guard let self, self.entry.thumbnailSource == source, let image else { return }
+                self.imageView.image = image
+                self.needsLayout = true
+            }
+        case .backgroundBrowserTab(let tabKey):
+            if let image = ThumbnailStore.shared.cachedTabImage(for: tabKey) {
+                imageView.image = image
+                needsLayout = true
+            }
         }
     }
 
